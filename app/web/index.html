@@ -72,6 +72,34 @@
         border-radius: 8px;
         background: #ffffff;
       }
+      .tab-nav {
+        position: sticky;
+        top: 0;
+        z-index: 10;
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 16px;
+        padding: 10px 0;
+        background: #f5f6f7;
+        border-bottom: 1px solid #d9dde3;
+      }
+      .tab-button {
+        border-color: #c3c8cf;
+        background: #ffffff;
+        color: #202124;
+      }
+      .tab-button.active {
+        border-color: #1b5e46;
+        background: #1f7a5a;
+        color: #ffffff;
+      }
+      .tab-panel {
+        display: none;
+      }
+      .tab-panel.active {
+        display: block;
+      }
       .status {
         min-width: 260px;
         border: 1px solid #c6d8ce;
@@ -163,6 +191,11 @@
       @media (max-width: 720px) {
         header { display: block; }
         .status { margin-top: 14px; min-width: 0; }
+        .tab-nav {
+          position: static;
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
         .media { grid-template-columns: 1fr; }
       }
     </style>
@@ -177,7 +210,18 @@
         <div class="status" id="systemStatus">状態を確認中...</div>
       </header>
 
-      <section>
+      <nav class="tab-nav" aria-label="機能タブ">
+        <button class="tab-button active" data-tab-target="training" type="button">学習</button>
+        <button class="tab-button" data-tab-target="model" type="button">モデル</button>
+        <button class="tab-button" data-tab-target="detection" type="button">検出</button>
+        <button class="tab-button" data-tab-target="feedback" type="button">フィードバック</button>
+        <button class="tab-button" data-tab-target="export" type="button">出力</button>
+        <button class="tab-button" data-tab-target="jobs" type="button">ジョブ</button>
+        <button class="tab-button" data-tab-target="storage" type="button">ストレージ</button>
+        <button class="tab-button" data-tab-target="settings" type="button">設定</button>
+      </nav>
+
+      <section class="tab-panel active" data-tab-panel="training">
         <h2>1. 学習動画</h2>
         <div class="grid">
           <label>ラベル
@@ -197,7 +241,7 @@
         <div class="result" id="trainingResult">未実行</div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="jobs">
         <h2>ジョブ</h2>
         <div class="row">
           <label>ジョブID
@@ -214,7 +258,7 @@
         <div class="list" id="jobLogsList"></div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="storage">
         <h2>ストレージ</h2>
         <div class="grid">
           <label>cleanup対象
@@ -238,7 +282,7 @@
         <div class="list" id="storageList"></div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="settings">
         <h2>設定</h2>
         <div class="actions">
           <button class="secondary" id="loadSettings">設定を読み込み</button>
@@ -248,7 +292,7 @@
         <div class="grid" id="settingsGrid"></div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="model">
         <h2>2. モデル</h2>
         <div class="grid">
           <label>モデル名
@@ -276,7 +320,7 @@
         <div class="list" id="modelVersionsList"></div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="detection">
         <h2>3. 検出</h2>
         <div class="grid">
           <label>対象動画
@@ -305,7 +349,7 @@
         <div class="list" id="segmentsList"></div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="feedback">
         <h2>4. フィードバック</h2>
         <div class="row">
           <label>フィードバック確認対象の検出結果ID
@@ -319,7 +363,7 @@
         <div class="list" id="feedbackList"></div>
       </section>
 
-      <section>
+      <section class="tab-panel" data-tab-panel="export">
         <h2>5. 出力とプレビュー</h2>
         <div class="row">
           <label>検出結果ID
@@ -380,6 +424,36 @@
         }
         return payload.data;
       }
+
+      function activateTab(tabName, updateHash = true) {
+        const target = document.querySelector(`[data-tab-panel="${tabName}"]`)
+          ? tabName
+          : "training";
+        document.querySelectorAll("[data-tab-target]").forEach((button) => {
+          const active = button.dataset.tabTarget === target;
+          button.classList.toggle("active", active);
+          button.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        document.querySelectorAll("[data-tab-panel]").forEach((panel) => {
+          panel.classList.toggle("active", panel.dataset.tabPanel === target);
+        });
+        if (updateHash) {
+          history.replaceState(null, "", `#${target}`);
+        }
+        if (target === "detection" && state.timeline) {
+          requestAnimationFrame(() => renderTimeline(state.timeline));
+        }
+      }
+
+      document.querySelectorAll("[data-tab-target]").forEach((button) => {
+        button.addEventListener("click", () => {
+          activateTab(button.dataset.tabTarget);
+        });
+      });
+
+      window.addEventListener("hashchange", () => {
+        activateTab(location.hash.replace("#", ""), false);
+      });
 
       async function refreshSystemStatus() {
         try {
@@ -1051,6 +1125,7 @@
       });
 
       refreshSystemStatus();
+      activateTab(location.hash.replace("#", ""), false);
       loadJobs().catch(() => {});
       loadStorage().catch(() => {});
       loadSettings().catch(() => {});

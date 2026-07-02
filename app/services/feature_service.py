@@ -74,6 +74,16 @@ class FeatureService:
             )
         return job.id
 
+    def list_training_features(
+        self,
+        source_video_id: int | None = None,
+        limit: int = 100,
+    ) -> list[Feature]:
+        return self.feature_repository.list_training_features(
+            source_video_id=source_video_id,
+            limit=limit,
+        )
+
     def run_training_feature_job(self, job_id: int) -> None:
         job_service = JobService(self.db)
         job = job_service._require_job(job_id)

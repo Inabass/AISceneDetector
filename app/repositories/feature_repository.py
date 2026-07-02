@@ -25,6 +25,20 @@ class FeatureRepository(Repository[Feature]):
             .limit(1)
         ).scalar_one_or_none()
 
+    def list_training_features(
+        self,
+        source_video_id: int | None = None,
+        limit: int = 100,
+    ) -> list[Feature]:
+        statement = select(Feature).where(Feature.kind == "training_frame_features")
+        if source_video_id is not None:
+            statement = statement.where(Feature.source_video_id == source_video_id)
+        return list(
+            self.db.execute(
+                statement.order_by(Feature.created_at.desc()).limit(limit)
+            ).scalars()
+        )
+
     def list_succeeded_training_features(
         self,
         feature_ids: list[int] | None = None,

@@ -246,6 +246,15 @@ Invoke-RestMethod -Method Post `
 
 返ってきた `data.id` がジョブIDです。
 
+生成済み特徴量の確認:
+
+```powershell
+curl.exe "http://127.0.0.1:8000/api/v1/training/features"
+curl.exe "http://127.0.0.1:8000/api/v1/training/features?video_id=1"
+```
+
+Web UIでは、`学習` タブの学習動画一覧に最新FeatureのID、status、フレーム数、保存先が表示されます。
+
 ```powershell
 curl.exe "http://127.0.0.1:8000/api/v1/jobs/1"
 ```

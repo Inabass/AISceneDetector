@@ -398,6 +398,7 @@
         lastJobId: null,
         timeline: null,
         selectedModel: null,
+        trainingFeatures: [],
       };
 
       const $ = (id) => document.getElementById(id);
@@ -740,10 +741,30 @@
       });
 
       async function loadTrainingVideos() {
-        const videos = await api("/api/v1/training/videos");
+        const [videos, features] = await Promise.all([
+          api("/api/v1/training/videos"),
+          api("/api/v1/training/features"),
+        ]);
+        state.trainingFeatures = features;
+        const latestFeatureByVideo = new Map();
+        for (const feature of features) {
+          if (!latestFeatureByVideo.has(feature.source_video_id)) {
+            latestFeatureByVideo.set(feature.source_video_id, feature);
+          }
+        }
         $("trainingVideosList").innerHTML = videos.map((video) => `
           <div class="item">
             <h3>Training Video ${video.id} / ${escapeHtml(video.label_type)}</h3>
+            ${(() => {
+              const feature = latestFeatureByVideo.get(video.id);
+              return feature ? `
+                <div class="meta">
+                  feature_id=${feature.id} / status=${escapeHtml(feature.status)} /
+                  frames=${feature.frame_count} / interval=${feature.frame_interval_sec}<br>
+                  ${escapeHtml(feature.path)}
+                </div>
+              ` : `<div class="meta">feature=未生成</div>`;
+            })()}
             <div class="meta">
               ${escapeHtml(video.original_filename)}<br>
               status=${escapeHtml(video.validation_status)} / processing=${escapeHtml(video.processing_status)} /

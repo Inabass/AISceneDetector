@@ -1,14 +1,36 @@
+import json
+
 from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
+from app.models.feature import Feature
 from app.models.job import Job
 from app.repositories.job_repository import JobRepository
+from app.schemas.feature import FeatureData, FeatureListResponse
 from app.schemas.job import FeatureJobRequest, JobData, JobResponse
 from app.services.feature_service import FeatureService, run_training_feature_job
 
 router = APIRouter(prefix="/training", tags=["features"])
+
+
+@router.get("/features", response_model=FeatureListResponse)
+def list_training_features(
+    request: Request,
+    video_id: int | None = None,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> FeatureListResponse:
+    features = FeatureService(db, settings).list_training_features(
+        source_video_id=video_id,
+        limit=limit,
+    )
+    return FeatureListResponse(
+        data=[to_feature_data(feature) for feature in features],
+        request_id=getattr(request.state, "request_id", None),
+    )
 
 
 @router.post("/videos/{video_id}/features", response_model=JobResponse, status_code=202)
@@ -45,4 +67,22 @@ def to_job_data(job: Job | None) -> JobData:
         current_step=job.current_step,
         error_code=job.error_code,
         error_message=job.error_message,
+    )
+
+
+def to_feature_data(feature: Feature) -> FeatureData:
+    return FeatureData(
+        id=feature.id,
+        source_video_id=feature.source_video_id,
+        kind=feature.kind,
+        path=feature.path,
+        dtype=feature.dtype,
+        shape=json.loads(feature.shape_json),
+        frame_interval_sec=feature.frame_interval_sec,
+        extractor=json.loads(feature.extractor_json),
+        cache_key=feature.cache_key,
+        status=feature.status,
+        frame_count=feature.frame_count,
+        created_by_job_id=feature.created_by_job_id,
+        created_at=feature.created_at.isoformat(),
     )

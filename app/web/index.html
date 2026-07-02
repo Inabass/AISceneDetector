@@ -278,6 +278,7 @@
           <button id="runDetection">検出を開始</button>
           <button class="secondary" id="loadDetections">検出結果を更新</button>
           <button class="secondary" id="loadSegments">選択中のシーンを表示</button>
+          <button class="secondary" id="regenerateSegments">選択中のシーンを再生成</button>
         </div>
         <div class="result" id="detectionResult">未実行</div>
         <div class="list" id="detectionsList"></div>
@@ -800,6 +801,24 @@
 
       $("loadSegments").addEventListener("click", async () => {
         try {
+          await loadSegments();
+        } catch (error) {
+          print("detectionResult", error.message);
+        }
+      });
+
+      $("regenerateSegments").addEventListener("click", async () => {
+        try {
+          const detectionId = state.detectionId || Number($("exportDetectionId").value);
+          const segments = await api(`/api/v1/detections/${detectionId}/segments/regenerate`, {
+            method: "POST",
+          });
+          print("detectionResult", {
+            detection_id: detectionId,
+            regenerated_segment_count: segments.length,
+            segments,
+          });
+          await loadDetections();
           await loadSegments();
         } catch (error) {
           print("detectionResult", error.message);

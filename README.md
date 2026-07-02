@@ -348,7 +348,16 @@ curl.exe "http://127.0.0.1:8000/api/v1/detections/1/timeline"
 curl.exe "http://127.0.0.1:8000/api/v1/detections/1/segments"
 ```
 
-シーン区間生成では、平滑化、しきい値判定、短いgapの結合、padding、最小/最大durationを適用します。既定値は環境変数で上書きできます。
+シーン区間生成では、平滑化、しきい値判定、短いgapの結合、padding、最小/最大durationを適用します。既定値は設定UIまたは環境変数で上書きできます。
+
+設定変更後に動画推論をやり直さず、保存済みtimelineからシーン区間だけ再生成できます。既存のsegment行は置き換えられます。過去のフィードバック履歴は残しますが、古いsegment IDへの参照は外します。フィードバックに保存済みの時刻範囲がある場合は、再生成後も `include_feedback:true` の再学習に利用できます。
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/v1/detections/1/segments/regenerate"
+```
+
+Web UIでは、`検出` セクションで検出結果を選択してから `選択中のシーンを再生成` を押します。
 
 ```text
 AISD_DEFAULT_SMOOTHING_WINDOW_SEC

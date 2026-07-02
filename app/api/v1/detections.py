@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
-from app.models.detection import DetectionResult
+from app.models.detection import DetectionResult, DetectionSegment
 from app.models.job import Job
 from app.repositories.job_repository import JobRepository
 from app.schemas.detection import (
@@ -105,27 +105,24 @@ def get_detection_segments(
 ) -> DetectionSegmentListResponse:
     segments = DetectionService(db, settings).list_segments(detection_id)
     return DetectionSegmentListResponse(
-        data=[
-            DetectionSegmentData(
-                id=segment.id,
-                detection_result_id=segment.detection_result_id,
-                segment_index=segment.segment_index,
-                start_sec=segment.start_sec,
-                end_sec=segment.end_sec,
-                padded_start_sec=segment.padded_start_sec,
-                padded_end_sec=segment.padded_end_sec,
-                duration_sec=segment.duration_sec,
-                score=segment.score,
-                max_score=segment.max_score,
-                average_score=segment.average_score,
-                representative_timestamp_sec=segment.representative_timestamp_sec,
-                start_frame_index=segment.start_frame_index,
-                end_frame_index=segment.end_frame_index,
-                status=segment.status,
-                metadata=json.loads(segment.metadata_json),
-            )
-            for segment in segments
-        ],
+        data=[to_segment_data(segment) for segment in segments],
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post(
+    "/{detection_id}/segments/regenerate",
+    response_model=DetectionSegmentListResponse,
+)
+def regenerate_detection_segments(
+    detection_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> DetectionSegmentListResponse:
+    segments = DetectionService(db, settings).generate_segments(detection_id)
+    return DetectionSegmentListResponse(
+        data=[to_segment_data(segment) for segment in segments],
         request_id=getattr(request.state, "request_id", None),
     )
 
@@ -148,6 +145,27 @@ def to_detection_data(detection: DetectionResult) -> DetectionData:
         summary=json.loads(detection.summary_json) if detection.summary_json else None,
         status=detection.status,
         job_id=detection.job_id,
+    )
+
+
+def to_segment_data(segment: DetectionSegment) -> DetectionSegmentData:
+    return DetectionSegmentData(
+        id=segment.id,
+        detection_result_id=segment.detection_result_id,
+        segment_index=segment.segment_index,
+        start_sec=segment.start_sec,
+        end_sec=segment.end_sec,
+        padded_start_sec=segment.padded_start_sec,
+        padded_end_sec=segment.padded_end_sec,
+        duration_sec=segment.duration_sec,
+        score=segment.score,
+        max_score=segment.max_score,
+        average_score=segment.average_score,
+        representative_timestamp_sec=segment.representative_timestamp_sec,
+        start_frame_index=segment.start_frame_index,
+        end_frame_index=segment.end_frame_index,
+        status=segment.status,
+        metadata=json.loads(segment.metadata_json),
     )
 
 

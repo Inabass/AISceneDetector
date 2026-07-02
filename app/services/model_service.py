@@ -429,10 +429,14 @@ class ModelService:
         detection = self.detection_repository.get(feedback.detection_result_id)
         if detection is None or detection.status != "succeeded":
             return None
-        if feedback.segment_id is None:
+        segment = (
+            self.detection_repository.get_segment(feedback.segment_id)
+            if feedback.segment_id is not None
+            else None
+        )
+        if segment is not None and segment.detection_result_id != detection.id:
             return None
-        segment = self.detection_repository.get_segment(feedback.segment_id)
-        if segment is None or segment.detection_result_id != detection.id:
+        if segment is None and (feedback.start_sec is None or feedback.end_sec is None):
             return None
 
         if extractor is None:
@@ -445,7 +449,7 @@ class ModelService:
             return self._feedback_feature_item(feedback, manifest, cache_key)
 
         video_path = self.storage.resolve_storage_path(detection.source_video_path)
-        timestamps = self._feedback_sample_timestamps(segment)
+        timestamps = self._feedback_sample_timestamps(feedback, segment)
         frames = self._read_feedback_frames(video_path, timestamps)
         try:
             vectors = extractor.encode_frames(frames).vectors
@@ -564,20 +568,33 @@ class ModelService:
             sha256=str(json.loads(feedback.metadata_json).get("source_sha256", "")),
         )
 
-    def _feedback_sample_timestamps(self, segment: Any) -> list[float]:
-        start = float(segment.padded_start_sec)
-        end = float(segment.padded_end_sec)
+    def _feedback_sample_timestamps(
+        self,
+        feedback: DetectionFeedback,
+        segment: Any | None,
+    ) -> list[float]:
+        if segment is not None:
+            start = float(segment.padded_start_sec)
+            end = float(segment.padded_end_sec)
+            representative = float(segment.representative_timestamp_sec)
+        else:
+            start = float(feedback.start_sec or 0.0)
+            end = float(feedback.end_sec or start)
+            metadata = json.loads(feedback.metadata_json)
+            representative = float(
+                metadata.get("representative_timestamp_sec")
+                or (start + max(0.0, end - start) / 2)
+            )
         if end <= start:
-            return [float(segment.representative_timestamp_sec)]
+            return [round(max(0.0, representative), 6)]
         duration = end - start
         max_frames = max(1, self._feedback_max_frames_per_segment())
         min_interval = max(0.01, self._feedback_min_frame_interval_sec())
         count = min(max_frames, max(1, int(duration / min_interval) + 1))
         if count <= 1:
-            return [float(segment.representative_timestamp_sec)]
+            return [round(max(0.0, representative), 6)]
         step = duration / (count + 1)
         timestamps = [start + (step * (index + 1)) for index in range(count)]
-        representative = float(segment.representative_timestamp_sec)
         if start <= representative <= end:
             middle = len(timestamps) // 2
             timestamps[middle] = representative

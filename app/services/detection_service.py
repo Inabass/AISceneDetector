@@ -19,6 +19,7 @@ from app.db.unit_of_work import UnitOfWork
 from app.models.detection import DetectionResult, DetectionSegment
 from app.models.model import ModelVersion
 from app.repositories.detection_repository import DetectionRepository
+from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.model_repository import ModelRepository
 from app.services.gpu_service import GpuService
 from app.services.job_service import JobService
@@ -330,6 +331,7 @@ class DetectionService:
         points = timeline.get("points") or []
         if not points:
             with UnitOfWork(self.db):
+                FeedbackRepository(self.db).clear_segment_references(detection.id)
                 self.repository.delete_segments(detection.id)
             return []
 
@@ -349,6 +351,7 @@ class DetectionService:
             settings=settings,
         )
         with UnitOfWork(self.db):
+            FeedbackRepository(self.db).clear_segment_references(detection.id)
             self.repository.delete_segments(detection.id)
             saved = []
             for index, candidate in enumerate(candidates, start=1):

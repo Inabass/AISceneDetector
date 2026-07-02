@@ -49,3 +49,12 @@ class FeedbackRepository(Repository[DetectionFeedback]):
                 .order_by(DetectionFeedback.created_at.desc())
             ).scalars()
         )
+
+    def clear_segment_references(self, detection_id: int) -> None:
+        feedback_items = self.db.execute(
+            select(DetectionFeedback).where(
+                DetectionFeedback.detection_result_id == detection_id
+            )
+        ).scalars()
+        for feedback in feedback_items:
+            feedback.segment_id = None

@@ -319,7 +319,9 @@
           <button class="secondary" id="trainModel">モデルを学習</button>
           <button class="secondary" id="loadModel">モデルを確認</button>
           <button class="secondary" id="loadModels">モデル一覧を更新</button>
+          <button class="secondary" id="loadTrainingReadiness">学習材料を確認</button>
         </div>
+        <div class="result" id="trainingReadinessResult">学習に使える特徴量数を確認できます。</div>
         <div class="result" id="modelResult">未実行</div>
         <div class="list" id="modelsList"></div>
         <div class="list" id="modelVersionsList"></div>
@@ -398,6 +400,7 @@
         lastJobId: null,
         timeline: null,
         selectedModel: null,
+        trainingVideos: [],
         trainingFeatures: [],
       };
 
@@ -745,7 +748,9 @@
           api("/api/v1/training/videos"),
           api("/api/v1/training/features"),
         ]);
+        state.trainingVideos = videos;
         state.trainingFeatures = features;
+        renderTrainingReadiness(videos, features);
         const latestFeatureByVideo = new Map();
         for (const feature of features) {
           if (!latestFeatureByVideo.has(feature.source_video_id)) {
@@ -787,6 +792,65 @@
         });
       }
 
+      $("loadTrainingReadiness").addEventListener("click", async () => {
+        try {
+          await loadTrainingReadiness();
+        } catch (error) {
+          print("trainingReadinessResult", error.message);
+        }
+      });
+
+      async function loadTrainingReadiness() {
+        const [videos, features] = await Promise.all([
+          api("/api/v1/training/videos"),
+          api("/api/v1/training/features"),
+        ]);
+        state.trainingVideos = videos;
+        state.trainingFeatures = features;
+        return renderTrainingReadiness(videos, features);
+      }
+
+      function renderTrainingReadiness(videos, features) {
+        const videoById = new Map(videos.map((video) => [video.id, video]));
+        const latestSucceededByVideo = new Map();
+        for (const feature of features) {
+          if (feature.status !== "succeeded") continue;
+          const video = videoById.get(feature.source_video_id);
+          if (!video || video.validation_status !== "valid" || video.processing_status !== "READY") continue;
+          if (!latestSucceededByVideo.has(feature.source_video_id)) {
+            latestSucceededByVideo.set(feature.source_video_id, feature);
+          }
+        }
+
+        const summary = {
+          positive_feature_count: 0,
+          negative_feature_count: 0,
+          positive_frame_count: 0,
+          negative_frame_count: 0,
+          usable_video_count: latestSucceededByVideo.size,
+          total_feature_count: features.length,
+          warnings: [],
+        };
+        for (const [videoId, feature] of latestSucceededByVideo) {
+          const video = videoById.get(videoId);
+          if (video.label_type === "positive") {
+            summary.positive_feature_count += 1;
+            summary.positive_frame_count += Number(feature.frame_count || 0);
+          } else if (video.label_type === "negative") {
+            summary.negative_feature_count += 1;
+            summary.negative_frame_count += Number(feature.frame_count || 0);
+          }
+        }
+        if (summary.positive_feature_count === 0) {
+          summary.warnings.push("positive特徴量がありません。モデル学習には少なくともpositive特徴量が必要です。");
+        }
+        if (summary.negative_feature_count === 0) {
+          summary.warnings.push("negative特徴量がありません。学習は可能ですが誤検出を抑えにくくなります。");
+        }
+        print("trainingReadinessResult", summary);
+        return summary;
+      }
+
       $("extractFeatures").addEventListener("click", async () => {
         try {
           if (!state.trainingVideoId) throw new Error("先に学習動画を登録してください。");
@@ -797,6 +861,7 @@
           });
           await pollJob(data.id, "trainingResult");
           await loadTrainingVideos();
+          await loadTrainingReadiness();
         } catch (error) {
           print("trainingResult", error.message);
         }
@@ -824,6 +889,7 @@
       $("trainModel").addEventListener("click", async () => {
         try {
           const modelId = Number($("modelId").value);
+          await loadTrainingReadiness();
           const data = await api(`/api/v1/models/${modelId}/train`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -867,6 +933,7 @@
       });
 
       async function loadModels() {
+        await loadTrainingReadiness();
         const models = await api("/api/v1/models");
         $("modelsList").innerHTML = models.map((model) => {
           const active = model.active_version;

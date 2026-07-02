@@ -254,6 +254,7 @@ curl.exe "http://127.0.0.1:8000/api/v1/training/features?video_id=1"
 ```
 
 Web UIでは、`学習` タブの学習動画一覧に最新FeatureのID、status、フレーム数、保存先が表示されます。
+`モデル` タブの `学習材料を確認` では、モデル学習に使えるpositive/negative特徴量数とフレーム数を確認できます。
 
 ```powershell
 curl.exe "http://127.0.0.1:8000/api/v1/jobs/1"

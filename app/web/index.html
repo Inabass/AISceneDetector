@@ -315,13 +315,16 @@
           <button id="createModel">モデルを作成</button>
           <button class="secondary" id="trainModel">モデルを学習</button>
           <button class="secondary" id="loadModel">モデルを確認</button>
+          <button class="secondary" id="loadModels">モデル一覧を更新</button>
         </div>
         <div class="result" id="modelResult">未実行</div>
+        <div class="list" id="modelsList"></div>
         <div class="list" id="modelVersionsList"></div>
       </section>
 
       <section class="tab-panel" data-tab-panel="detection">
         <h2>3. 検出</h2>
+        <div class="result" id="selectedModelResult">検出に使うモデルID: 1</div>
         <div class="grid">
           <label>対象動画
             <input id="detectionFile" type="file" accept="video/*">
@@ -391,6 +394,7 @@
         detectionId: null,
         lastJobId: null,
         timeline: null,
+        selectedModel: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -423,6 +427,20 @@
           throw new Error(JSON.stringify(payload.error || payload, null, 2));
         }
         return payload.data;
+      }
+
+      function updateSelectedModel(model) {
+        if (model) {
+          state.selectedModel = model;
+          $("modelId").value = model.id;
+        } else {
+          state.selectedModel = null;
+        }
+        const modelId = Number($("modelId").value);
+        const active = state.selectedModel?.active_version;
+        $("selectedModelResult").textContent = active
+          ? `検出に使うモデルID: ${modelId} / ${state.selectedModel.name} / active ${active.version} / threshold=${Number(active.thresholds?.positive ?? 0).toFixed(4)}`
+          : `検出に使うモデルID: ${modelId} / active version未確認`;
       }
 
       function activateTab(tabName, updateHash = true) {
@@ -727,7 +745,9 @@
             }),
           });
           $("modelId").value = data.id;
+          updateSelectedModel(data);
           print("modelResult", data);
+          await loadModels();
         } catch (error) {
           print("modelResult", error.message);
         }
@@ -746,8 +766,10 @@
           });
           await pollJob(data.id, "modelResult");
           const model = await api(`/api/v1/models/${modelId}`);
+          updateSelectedModel(model);
           print("modelResult", model);
           renderModelVersions(model);
+          await loadModels();
         } catch (error) {
           print("modelResult", error.message);
         }
@@ -756,12 +778,68 @@
       $("loadModel").addEventListener("click", async () => {
         try {
           const data = await api(`/api/v1/models/${Number($("modelId").value)}`);
+          updateSelectedModel(data);
           print("modelResult", data);
           renderModelVersions(data);
         } catch (error) {
           print("modelResult", error.message);
         }
       });
+
+      $("modelId").addEventListener("change", () => {
+        updateSelectedModel(null);
+      });
+
+      $("loadModels").addEventListener("click", async () => {
+        try {
+          await loadModels();
+        } catch (error) {
+          print("modelResult", error.message);
+        }
+      });
+
+      async function loadModels() {
+        const models = await api("/api/v1/models");
+        $("modelsList").innerHTML = models.map((model) => {
+          const active = model.active_version;
+          const thresholds = active?.thresholds || {};
+          const metrics = active?.metrics || {};
+          return `
+            <div class="item">
+              <h3>Model ${model.id} / ${escapeHtml(model.name)}</h3>
+              <div class="meta">
+                active_version_id=${model.active_version_id ?? "-"} /
+                active=${active ? escapeHtml(active.version) : "-"} /
+                versions=${model.versions.length}<br>
+                threshold=${active ? Number(thresholds.positive ?? 0).toFixed(4) : "-"} /
+                positive_vectors=${metrics.positive_vector_count ?? 0} /
+                negative_vectors=${metrics.negative_vector_count ?? 0}<br>
+                ${escapeHtml(model.description || "")}
+              </div>
+              <div class="actions">
+                <button class="secondary" data-select-model="${model.id}" ${active ? "" : "disabled"}>検出に使う</button>
+                <button class="secondary" data-open-model="${model.id}">詳細を表示</button>
+              </div>
+            </div>
+          `;
+        }).join("") || "<p>モデルはまだありません。</p>";
+        $("modelsList").querySelectorAll("[data-select-model]").forEach((button) => {
+          button.addEventListener("click", () => {
+            const model = models.find((item) => item.id === Number(button.dataset.selectModel));
+            updateSelectedModel(model);
+            print("modelResult", model);
+            renderModelVersions(model);
+          });
+        });
+        $("modelsList").querySelectorAll("[data-open-model]").forEach((button) => {
+          button.addEventListener("click", async () => {
+            const model = await api(`/api/v1/models/${Number(button.dataset.openModel)}`);
+            updateSelectedModel(model);
+            print("modelResult", model);
+            renderModelVersions(model);
+          });
+        });
+      }
 
       function renderModelVersions(model) {
         $("modelVersionsList").innerHTML = model.versions.map((version) => {
@@ -800,8 +878,10 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ version_id: versionId }),
           });
+          updateSelectedModel(model);
           print("modelResult", model);
           renderModelVersions(model);
+          await loadModels();
         } catch (error) {
           print("modelResult", error.message);
         }
@@ -811,8 +891,9 @@
         try {
           const file = $("detectionFile").files[0];
           if (!file) throw new Error("対象動画を選択してください。");
+          updateSelectedModel(state.selectedModel);
           const form = new FormData();
-          form.append("model_id", $("modelId").value);
+          form.append("model_id", String(Number($("modelId").value)));
           form.append("frame_interval_sec", $("frameInterval").value);
           form.append("batch_size", $("batchSize").value);
           form.append("file", file);
@@ -1126,9 +1207,11 @@
 
       refreshSystemStatus();
       activateTab(location.hash.replace("#", ""), false);
+      updateSelectedModel(null);
       loadJobs().catch(() => {});
       loadStorage().catch(() => {});
       loadSettings().catch(() => {});
+      loadModels().catch(() => {});
       loadDetections().catch(() => {});
       loadExports().catch(() => {});
       loadFeedback().catch(() => {});

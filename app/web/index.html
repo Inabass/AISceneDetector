@@ -237,8 +237,11 @@
         <div class="actions">
           <button id="uploadTraining">学習動画を登録</button>
           <button class="secondary" id="extractFeatures">特徴量を生成</button>
+          <button class="secondary" id="loadTrainingVideos">学習動画一覧を更新</button>
         </div>
+        <div class="result" id="selectedTrainingResult">選択中の学習動画ID: なし</div>
         <div class="result" id="trainingResult">未実行</div>
+        <div class="list" id="trainingVideosList"></div>
       </section>
 
       <section class="tab-panel" data-tab-panel="jobs">
@@ -441,6 +444,13 @@
         $("selectedModelResult").textContent = active
           ? `検出に使うモデルID: ${modelId} / ${state.selectedModel.name} / active ${active.version} / threshold=${Number(active.thresholds?.positive ?? 0).toFixed(4)}`
           : `検出に使うモデルID: ${modelId} / active version未確認`;
+      }
+
+      function updateSelectedTrainingVideo(video) {
+        state.trainingVideoId = video ? video.id : state.trainingVideoId;
+        $("selectedTrainingResult").textContent = state.trainingVideoId
+          ? `選択中の学習動画ID: ${state.trainingVideoId}${video ? ` / ${video.label_type} / ${video.original_filename}` : ""}`
+          : "選択中の学習動画ID: なし";
       }
 
       function activateTab(tabName, updateHash = true) {
@@ -713,12 +723,48 @@
           form.append("label_type", $("trainingLabel").value);
           form.append("file", file);
           const data = await api("/api/v1/training/videos", { method: "POST", body: form });
-          state.trainingVideoId = data.id;
+          updateSelectedTrainingVideo(data);
           print("trainingResult", data);
+          await loadTrainingVideos();
         } catch (error) {
           print("trainingResult", error.message);
         }
       });
+
+      $("loadTrainingVideos").addEventListener("click", async () => {
+        try {
+          await loadTrainingVideos();
+        } catch (error) {
+          print("trainingResult", error.message);
+        }
+      });
+
+      async function loadTrainingVideos() {
+        const videos = await api("/api/v1/training/videos");
+        $("trainingVideosList").innerHTML = videos.map((video) => `
+          <div class="item">
+            <h3>Training Video ${video.id} / ${escapeHtml(video.label_type)}</h3>
+            <div class="meta">
+              ${escapeHtml(video.original_filename)}<br>
+              status=${escapeHtml(video.validation_status)} / processing=${escapeHtml(video.processing_status)} /
+              ${video.width ?? "-"}x${video.height ?? "-"} / ${video.duration !== null ? `${Number(video.duration).toFixed(3)}s` : "-"}<br>
+              sha256=${escapeHtml(video.sha256)}
+              ${video.duplicated ? `<br>duplicated=true / duplicate_of_video_id=${video.duplicate_of_video_id ?? "-"}` : ""}
+              ${video.validation_error ? `<br>error=${escapeHtml(video.validation_error)}` : ""}
+            </div>
+            <div class="actions">
+              <button class="secondary" data-training-video="${video.id}" ${video.validation_status === "valid" && video.processing_status === "READY" ? "" : "disabled"}>特徴量生成に使う</button>
+            </div>
+          </div>
+        `).join("") || "<p>学習動画はまだありません。</p>";
+        $("trainingVideosList").querySelectorAll("[data-training-video]").forEach((button) => {
+          button.addEventListener("click", () => {
+            const video = videos.find((item) => item.id === Number(button.dataset.trainingVideo));
+            updateSelectedTrainingVideo(video);
+            print("trainingResult", video);
+          });
+        });
+      }
 
       $("extractFeatures").addEventListener("click", async () => {
         try {
@@ -729,6 +775,7 @@
             body: JSON.stringify({ frame_interval_sec: 1.0, batch_size: 16 }),
           });
           await pollJob(data.id, "trainingResult");
+          await loadTrainingVideos();
         } catch (error) {
           print("trainingResult", error.message);
         }
@@ -1207,7 +1254,9 @@
 
       refreshSystemStatus();
       activateTab(location.hash.replace("#", ""), false);
+      updateSelectedTrainingVideo(null);
       updateSelectedModel(null);
+      loadTrainingVideos().catch(() => {});
       loadJobs().catch(() => {});
       loadStorage().catch(() => {});
       loadSettings().catch(() => {});

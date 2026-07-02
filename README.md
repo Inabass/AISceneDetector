@@ -342,6 +342,8 @@ timeline:
 curl.exe "http://127.0.0.1:8000/api/v1/detections/1/timeline"
 ```
 
+Web UIでは、`検出` セクションで検出結果を選択すると、スコア曲線、threshold、生成済みシーン範囲をタイムラインとして確認できます。長いtimelineは描画時に画面幅へ間引いて表示します。
+
 検出されたシーン区間:
 
 ```powershell

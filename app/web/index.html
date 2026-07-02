@@ -144,6 +144,21 @@
         border-radius: 6px;
         background: #111;
       }
+      .timeline-panel {
+        margin-top: 12px;
+        border: 1px solid #d9dde3;
+        border-radius: 6px;
+        background: #fbfcfd;
+        padding: 10px;
+      }
+      .timeline-canvas {
+        display: block;
+        width: 100%;
+        height: 220px;
+        border: 1px solid #d9dde3;
+        border-radius: 6px;
+        background: #ffffff;
+      }
       a { color: #0b57d0; }
       @media (max-width: 720px) {
         header { display: block; }
@@ -282,6 +297,11 @@
         </div>
         <div class="result" id="detectionResult">未実行</div>
         <div class="list" id="detectionsList"></div>
+        <div class="timeline-panel">
+          <h3>タイムライン</h3>
+          <canvas class="timeline-canvas" id="timelineCanvas" width="1080" height="260"></canvas>
+          <div class="meta" id="timelineSummary">検出結果を選択するとスコア曲線を表示します。</div>
+        </div>
         <div class="list" id="segmentsList"></div>
       </section>
 
@@ -326,6 +346,7 @@
         trainingVideoId: null,
         detectionId: null,
         lastJobId: null,
+        timeline: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -762,6 +783,7 @@
       async function loadSegments() {
         const detectionId = state.detectionId || Number($("exportDetectionId").value);
         const segments = await api(`/api/v1/detections/${detectionId}/segments`);
+        await loadTimeline(detectionId);
         $("segmentsList").innerHTML = segments.map((segment) => `
           <div class="item">
             <h3>シーン ${segment.segment_index}</h3>
@@ -822,6 +844,120 @@
           await loadSegments();
         } catch (error) {
           print("detectionResult", error.message);
+        }
+      });
+
+      async function loadTimeline(detectionId) {
+        try {
+          const timeline = await api(`/api/v1/detections/${detectionId}/timeline`);
+          renderTimeline(timeline);
+        } catch (error) {
+          $("timelineSummary").textContent = `タイムラインを表示できません: ${error.message}`;
+          clearTimelineCanvas();
+        }
+      }
+
+      function clearTimelineCanvas() {
+        state.timeline = null;
+        const canvas = $("timelineCanvas");
+        const context = canvas.getContext("2d");
+        context.clearRect(0, 0, canvas.width, canvas.height);
+      }
+
+      function renderTimeline(timeline) {
+        state.timeline = timeline;
+        const points = Array.isArray(timeline.points) ? timeline.points : [];
+        const segments = Array.isArray(timeline.segments) ? timeline.segments : [];
+        const canvas = $("timelineCanvas");
+        const context = canvas.getContext("2d");
+        const rect = canvas.getBoundingClientRect();
+        const ratio = window.devicePixelRatio || 1;
+        canvas.width = Math.max(640, Math.floor(rect.width * ratio));
+        canvas.height = Math.max(220, Math.floor(rect.height * ratio));
+        context.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+        const width = canvas.width / ratio;
+        const height = canvas.height / ratio;
+        const pad = { left: 46, right: 18, top: 16, bottom: 34 };
+        const chartWidth = width - pad.left - pad.right;
+        const chartHeight = height - pad.top - pad.bottom;
+        context.clearRect(0, 0, width, height);
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, width, height);
+
+        if (!points.length) {
+          context.fillStyle = "#5f6368";
+          context.font = "13px Yu Gothic, Meiryo, Arial";
+          context.fillText("タイムラインのpointがありません。", pad.left, pad.top + 28);
+          $("timelineSummary").textContent = "タイムラインのpointがありません。";
+          return;
+        }
+
+        const maxTimestamp = Math.max(
+          ...points.map((point) => Number(point.timestamp_sec || 0)),
+          ...segments.map((segment) => Number(segment.padded_end_sec || 0)),
+          Number(timeline.duration || 0),
+          1,
+        );
+        const scores = points.map((point) => Number(point.detection_score ?? point.confidence ?? 0));
+        const threshold = Number(timeline.threshold ?? 0);
+        const maxScore = Math.max(1, threshold, ...scores);
+        const x = (sec) => pad.left + (Math.max(0, Number(sec || 0)) / maxTimestamp) * chartWidth;
+        const y = (score) => pad.top + chartHeight - (Math.max(0, Number(score || 0)) / maxScore) * chartHeight;
+
+        context.fillStyle = "#f1f8f5";
+        for (const segment of segments) {
+          const start = x(segment.padded_start_sec ?? segment.start_sec);
+          const end = x(segment.padded_end_sec ?? segment.end_sec);
+          context.fillRect(start, pad.top, Math.max(1, end - start), chartHeight);
+        }
+
+        context.strokeStyle = "#d9dde3";
+        context.lineWidth = 1;
+        context.beginPath();
+        context.moveTo(pad.left, pad.top);
+        context.lineTo(pad.left, pad.top + chartHeight);
+        context.lineTo(pad.left + chartWidth, pad.top + chartHeight);
+        context.stroke();
+
+        context.strokeStyle = "#b3261e";
+        context.setLineDash([5, 4]);
+        context.beginPath();
+        context.moveTo(pad.left, y(threshold));
+        context.lineTo(pad.left + chartWidth, y(threshold));
+        context.stroke();
+        context.setLineDash([]);
+
+        const step = Math.max(1, Math.ceil(points.length / Math.max(1, chartWidth)));
+        context.strokeStyle = "#1f7a5a";
+        context.lineWidth = 1.7;
+        context.beginPath();
+        points.forEach((point, index) => {
+          if (index % step !== 0 && index !== points.length - 1) return;
+          const px = x(point.timestamp_sec);
+          const py = y(point.detection_score ?? point.confidence ?? 0);
+          if (index === 0) context.moveTo(px, py);
+          else context.lineTo(px, py);
+        });
+        context.stroke();
+
+        context.fillStyle = "#3c4043";
+        context.font = "12px Yu Gothic, Meiryo, Arial";
+        context.fillText("score", 8, pad.top + 6);
+        context.fillText("0", pad.left - 18, pad.top + chartHeight + 4);
+        context.fillText(maxScore.toFixed(2), 8, pad.top + 12);
+        context.fillText(`${maxTimestamp.toFixed(1)}s`, pad.left + chartWidth - 48, height - 10);
+        context.fillStyle = "#b3261e";
+        context.fillText(`threshold ${threshold.toFixed(4)}`, pad.left + 6, Math.max(14, y(threshold) - 6));
+
+        const positiveFrames = Number(timeline.summary?.positive_frames ?? 0);
+        $("timelineSummary").textContent =
+          `points=${points.length} / positive_frames=${positiveFrames} / segments=${segments.length} / max_score=${Math.max(...scores).toFixed(4)}`;
+      }
+
+      window.addEventListener("resize", () => {
+        if (state.timeline) {
+          renderTimeline(state.timeline);
         }
       });
 

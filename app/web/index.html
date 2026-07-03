@@ -100,6 +100,29 @@
       .tab-panel.active {
         display: block;
       }
+      .selection-bar {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .pill {
+        min-height: 44px;
+        border: 1px solid #d9dde3;
+        border-radius: 8px;
+        background: #ffffff;
+        padding: 8px 10px;
+        color: #3c4043;
+        font-size: 12px;
+        line-height: 1.35;
+        overflow-wrap: anywhere;
+      }
+      .pill strong {
+        display: block;
+        color: #202124;
+        font-size: 13px;
+        margin-bottom: 2px;
+      }
       .status {
         min-width: 260px;
         border: 1px solid #c6d8ce;
@@ -148,9 +171,56 @@
         border-top: 1px solid #eceff3;
         padding-top: 10px;
       }
+      .item-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 6px;
+      }
       .item:first-child {
         border-top: 0;
         padding-top: 0;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        min-height: 24px;
+        border: 1px solid #cbd1d8;
+        border-radius: 999px;
+        padding: 2px 8px;
+        background: #f8fafd;
+        color: #3c4043;
+        font-size: 12px;
+        line-height: 1.2;
+      }
+      .badge.success {
+        border-color: #b7d7c7;
+        background: #edf7f1;
+        color: #176244;
+      }
+      .badge.warning {
+        border-color: #f3d38b;
+        background: #fff8e1;
+        color: #7a4d00;
+      }
+      .badge.danger {
+        border-color: #f0b8b8;
+        background: #fceeee;
+        color: #a12720;
+      }
+      .badge.neutral {
+        border-color: #cbd1d8;
+        background: #f1f3f4;
+        color: #3c4043;
+      }
+      .empty {
+        color: #5f6368;
+        border: 1px dashed #cbd1d8;
+        border-radius: 8px;
+        padding: 14px;
+        background: #fbfcfd;
       }
       .meta {
         color: #5f6368;
@@ -220,6 +290,12 @@
         <button class="tab-button" data-tab-target="storage" type="button">ストレージ</button>
         <button class="tab-button" data-tab-target="settings" type="button">設定</button>
       </nav>
+      <div class="selection-bar" aria-label="現在の選択">
+        <div class="pill"><strong>学習動画</strong><span id="selectionTraining">未選択</span></div>
+        <div class="pill"><strong>モデル</strong><span id="selectionModel">ID 1 / 未確認</span></div>
+        <div class="pill"><strong>検出結果</strong><span id="selectionDetection">未選択</span></div>
+        <div class="pill"><strong>ジョブ</strong><span id="selectionJob">未選択</span></div>
+      </div>
 
       <section class="tab-panel active" data-tab-panel="training">
         <h2>1. 学習動画</h2>
@@ -419,6 +495,37 @@
         $(id).textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
       }
 
+      function empty(message) {
+        return `<div class="empty">${escapeHtml(message)}</div>`;
+      }
+
+      function badge(value) {
+        const text = String(value || "-");
+        const normalized = text.toLowerCase();
+        let tone = "neutral";
+        if (["ready", "valid", "succeeded", "positive"].includes(normalized)) tone = "success";
+        if (["queued", "running", "warning_opencv_unreadable", "ignore"].includes(normalized)) tone = "warning";
+        if (["failed", "invalid", "cancelled", "negative"].includes(normalized)) tone = "danger";
+        return `<span class="badge ${tone}">${escapeHtml(text)}</span>`;
+      }
+
+      function renderSelectionBar() {
+        $("selectionTraining").textContent = state.trainingVideoId
+          ? `ID ${state.trainingVideoId}`
+          : "未選択";
+        const modelId = Number($("modelId").value || 0);
+        const activeVersion = state.selectedModel?.active_version?.version;
+        $("selectionModel").textContent = modelId
+          ? `ID ${modelId}${activeVersion ? ` / ${state.selectedModel.name} / ${activeVersion}` : " / 未確認"}`
+          : "未選択";
+        $("selectionDetection").textContent = state.detectionId
+          ? `ID ${state.detectionId}`
+          : "未選択";
+        $("selectionJob").textContent = state.lastJobId
+          ? `ID ${state.lastJobId}`
+          : "未選択";
+      }
+
       function formatBytes(bytes) {
         const value = Number(bytes || 0);
         if (value < 1024) return `${value} B`;
@@ -448,6 +555,7 @@
         $("selectedModelResult").textContent = active
           ? `検出に使うモデルID: ${modelId} / ${state.selectedModel.name} / active ${active.version} / threshold=${Number(active.thresholds?.positive ?? 0).toFixed(4)}`
           : `検出に使うモデルID: ${modelId} / active version未確認`;
+        renderSelectionBar();
       }
 
       function updateSelectedTrainingVideo(video) {
@@ -455,6 +563,7 @@
         $("selectedTrainingResult").textContent = state.trainingVideoId
           ? `選択中の学習動画ID: ${state.trainingVideoId}${video ? ` / ${video.label_type} / ${video.original_filename}` : ""}`
           : "選択中の学習動画ID: なし";
+        renderSelectionBar();
       }
 
       function activateTab(tabName, updateHash = true) {
@@ -507,6 +616,7 @@
 
       async function pollJob(jobId, targetId) {
         state.lastJobId = jobId;
+        renderSelectionBar();
         $("jobId").value = jobId;
         for (;;) {
           const job = await api(`/api/v1/jobs/${jobId}`);
@@ -522,7 +632,10 @@
         const jobs = await api("/api/v1/jobs");
         $("jobsList").innerHTML = jobs.map((job) => `
           <div class="item">
-            <h3>Job ${job.id} / ${job.status}</h3>
+            <div class="item-header">
+              <h3>Job ${job.id}</h3>
+              ${badge(job.status)}
+            </div>
             <div class="meta">
               type=${escapeHtml(job.type)} / progress=${job.progress}% /
               step=${escapeHtml(job.current_step || "-")}<br>
@@ -533,7 +646,7 @@
               ${["failed", "cancelled"].includes(job.status) ? `<button class="secondary" data-retry-job="${job.id}">再試行</button>` : ""}
             </div>
           </div>
-        `).join("") || "<p>ジョブはまだありません。</p>";
+        `).join("") || empty("ジョブはまだありません。");
         $("jobsList").querySelectorAll("[data-job]").forEach((button) => {
           button.addEventListener("click", async () => {
             $("jobId").value = button.dataset.job;
@@ -610,7 +723,10 @@
         });
         $("storageList").innerHTML = usage.areas.map((area) => `
           <div class="item">
-            <h3>${escapeHtml(area.name)}</h3>
+            <div class="item-header">
+              <h3>${escapeHtml(area.name)}</h3>
+              ${badge(formatBytes(area.total_bytes))}
+            </div>
             <div class="meta">
               ${escapeHtml(area.path)}<br>
               files=${area.file_count} / size=${formatBytes(area.total_bytes)}
@@ -759,12 +875,15 @@
         }
         $("trainingVideosList").innerHTML = videos.map((video) => `
           <div class="item">
-            <h3>Training Video ${video.id} / ${escapeHtml(video.label_type)}</h3>
+            <div class="item-header">
+              <h3>Training Video ${video.id} / ${escapeHtml(video.label_type)}</h3>
+              <span>${badge(video.validation_status)} ${badge(video.processing_status)}</span>
+            </div>
             ${(() => {
               const feature = latestFeatureByVideo.get(video.id);
               return feature ? `
                 <div class="meta">
-                  feature_id=${feature.id} / status=${escapeHtml(feature.status)} /
+                  feature_id=${feature.id} / ${badge(feature.status)} /
                   frames=${feature.frame_count} / interval=${feature.frame_interval_sec}<br>
                   ${escapeHtml(feature.path)}
                 </div>
@@ -782,7 +901,7 @@
               <button class="secondary" data-training-video="${video.id}" ${video.validation_status === "valid" && video.processing_status === "READY" ? "" : "disabled"}>特徴量生成に使う</button>
             </div>
           </div>
-        `).join("") || "<p>学習動画はまだありません。</p>";
+        `).join("") || empty("学習動画はまだありません。");
         $("trainingVideosList").querySelectorAll("[data-training-video]").forEach((button) => {
           button.addEventListener("click", () => {
             const video = videos.find((item) => item.id === Number(button.dataset.trainingVideo));
@@ -924,6 +1043,18 @@
         updateSelectedModel(null);
       });
 
+      $("exportDetectionId").addEventListener("change", () => {
+        state.detectionId = Number($("exportDetectionId").value) || null;
+        $("feedbackDetectionId").value = $("exportDetectionId").value;
+        renderSelectionBar();
+      });
+
+      $("feedbackDetectionId").addEventListener("change", () => {
+        state.detectionId = Number($("feedbackDetectionId").value) || null;
+        $("exportDetectionId").value = $("feedbackDetectionId").value;
+        renderSelectionBar();
+      });
+
       $("loadModels").addEventListener("click", async () => {
         try {
           await loadModels();
@@ -941,7 +1072,10 @@
           const metrics = active?.metrics || {};
           return `
             <div class="item">
-              <h3>Model ${model.id} / ${escapeHtml(model.name)}</h3>
+              <div class="item-header">
+                <h3>Model ${model.id} / ${escapeHtml(model.name)}</h3>
+                ${active ? badge(active.status) : badge("未学習")}
+              </div>
               <div class="meta">
                 active_version_id=${model.active_version_id ?? "-"} /
                 active=${active ? escapeHtml(active.version) : "-"} /
@@ -957,7 +1091,7 @@
               </div>
             </div>
           `;
-        }).join("") || "<p>モデルはまだありません。</p>";
+        }).join("") || empty("モデルはまだありません。");
         $("modelsList").querySelectorAll("[data-select-model]").forEach((button) => {
           button.addEventListener("click", () => {
             const model = models.find((item) => item.id === Number(button.dataset.selectModel));
@@ -983,7 +1117,10 @@
           const thresholds = version.thresholds || {};
           return `
             <div class="item">
-              <h3>${escapeHtml(version.version)} ${isActive ? "/ 有効" : ""}</h3>
+              <div class="item-header">
+                <h3>${escapeHtml(version.version)} ${isActive ? "/ 有効" : ""}</h3>
+                ${badge(version.status)}
+              </div>
               <div class="meta">
                 version_id=${version.id} / status=${escapeHtml(version.status)} / job_id=${version.created_by_job_id ?? "-"}<br>
                 threshold=${Number(thresholds.positive ?? 0).toFixed(4)} / margin=${Number(thresholds.margin ?? 0).toFixed(4)}<br>
@@ -998,7 +1135,7 @@
               </div>
             </div>
           `;
-        }).join("") || "<p>モデルバージョンはまだありません。</p>";
+        }).join("") || empty("モデルバージョンはまだありません。");
         $("modelVersionsList").querySelectorAll("[data-rollback-version]").forEach((button) => {
           button.addEventListener("click", async () => {
             await rollbackModel(model.id, Number(button.dataset.rollbackVersion));
@@ -1045,18 +1182,22 @@
         const detections = await api("/api/v1/detections");
         $("detectionsList").innerHTML = detections.map((item) => `
           <div class="item">
-            <h3>検出ID ${item.id} / ${item.status}</h3>
+            <div class="item-header">
+              <h3>検出ID ${item.id}</h3>
+              ${badge(item.status)}
+            </div>
             <div class="meta">${escapeHtml(item.source_filename)} / model_version_id=${item.model_version_id} / segments=${item.summary?.segment_count ?? "-"}</div>
             <div class="actions">
-          <button class="secondary" data-detection="${item.id}">この検出を選択</button>
+              <button class="secondary" data-detection="${item.id}">この検出を選択</button>
             </div>
           </div>
-        `).join("");
+        `).join("") || empty("検出結果はまだありません。");
         $("detectionsList").querySelectorAll("[data-detection]").forEach((button) => {
           button.addEventListener("click", () => {
             state.detectionId = Number(button.dataset.detection);
             $("exportDetectionId").value = state.detectionId;
             $("feedbackDetectionId").value = state.detectionId;
+            renderSelectionBar();
             loadSegments();
           });
         });
@@ -1072,11 +1213,18 @@
 
       async function loadSegments() {
         const detectionId = state.detectionId || Number($("exportDetectionId").value);
+        state.detectionId = detectionId;
+        $("exportDetectionId").value = detectionId;
+        $("feedbackDetectionId").value = detectionId;
+        renderSelectionBar();
         const segments = await api(`/api/v1/detections/${detectionId}/segments`);
         await loadTimeline(detectionId);
         $("segmentsList").innerHTML = segments.map((segment) => `
           <div class="item">
-            <h3>シーン ${segment.segment_index}</h3>
+            <div class="item-header">
+              <h3>シーン ${segment.segment_index}</h3>
+              ${badge(segment.status || "detected")}
+            </div>
             ${segment.metadata?.thumbnail_url ? `
               <div class="media">
                 <a href="${escapeHtml(segment.metadata.thumbnail_url)}" target="_blank">
@@ -1099,7 +1247,7 @@
               <button class="secondary" data-feedback-label="ignore" data-feedback-segment="${segment.id}" data-feedback-detection="${segment.detection_result_id}">無視</button>
             </div>
           </div>
-        `).join("") || "<p>シーン区間はありません。</p>";
+        `).join("") || empty("シーン区間はありません。しきい値やpadding設定を確認してください。");
         $("segmentsList").querySelectorAll("[data-feedback-label]").forEach((button) => {
           button.addEventListener("click", async () => {
             await createFeedback(
@@ -1276,7 +1424,10 @@
         const feedback = await api(`/api/v1/feedback?detection_id=${detectionId}`);
         $("feedbackList").innerHTML = feedback.map((item) => `
           <div class="item">
-            <h3>Feedback ${item.id} / ${item.label}</h3>
+            <div class="item-header">
+              <h3>Feedback ${item.id}</h3>
+              ${badge(item.label)}
+            </div>
             <div class="meta">
               detection_id=${item.detection_result_id} / segment_id=${item.segment_id ?? "-"} /
               model_version_id=${item.model_version_id}<br>
@@ -1284,7 +1435,7 @@
               source=${escapeHtml(item.source)}
             </div>
           </div>
-        `).join("") || "<p>フィードバックはまだありません。</p>";
+        `).join("") || empty("フィードバックはまだありません。検出タブのシーン一覧から記録できます。");
       }
 
       $("loadFeedback").addEventListener("click", async () => {
@@ -1316,7 +1467,10 @@
         const exports = await api("/api/v1/exports");
         $("exportsList").innerHTML = exports.map((item) => `
           <div class="item">
-            <h3>Export ${item.id} / ${item.status} / ${item.mode}</h3>
+            <div class="item-header">
+              <h3>Export ${item.id} / ${item.mode}</h3>
+              ${badge(item.status)}
+            </div>
             <div class="meta">
               detection_id=${item.detection_result_id} / segment_id=${item.segment_id ?? "-"}<br>
               ${escapeHtml(item.output_path || "-")}${item.asset_error_message ? `<br>preview error: ${escapeHtml(item.asset_error_message)}` : ""}
@@ -1329,7 +1483,7 @@
               ${item.output_url ? `<a href="${escapeHtml(item.output_url)}" target="_blank">出力動画を開く</a>` : ""}
             </div>
           </div>
-        `).join("") || "<p>出力はまだありません。</p>";
+        `).join("") || empty("出力はまだありません。検出結果を選択してシーンを出力してください。");
       }
 
       $("loadExports").addEventListener("click", async () => {

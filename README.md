@@ -137,6 +137,7 @@ python -m pytest tests\test_storage_service.py
 - StorageService のパス安全化
 - SettingsService の保存とvalidation
 - JobService の状態遷移、checkpoint、ログ
+- ModelService の学習ジョブ作成、入力validation、二重起動防止
 - シーン区間生成のthreshold、gap結合、padding、最大長分割
 - API envelope、request_id、ValidationError形式
 - Feature一覧APIのmetadataレスポンスとvideo_id絞り込み

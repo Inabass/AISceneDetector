@@ -137,6 +137,7 @@ python -m pytest tests\test_storage_service.py
 - StorageService のパス安全化
 - SettingsService の保存とvalidation
 - JobService の状態遷移、checkpoint、ログ
+- シーン区間生成のthreshold、gap結合、padding、最大長分割
 - API envelope、request_id、ValidationError形式
 
 GitHub Actionsでは `.github/workflows/tests.yml` が `requirements-ci.txt` を使って軽量テストを実行します。CIではCUDA、OpenCLIPモデル本体、ffmpegを使うテストは実行しません。

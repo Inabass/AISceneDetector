@@ -5,7 +5,29 @@ on:
     branches:
       - main
       - master
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "alembic/**"
+      - "migrations/**"
+      - ".github/workflows/tests.yml"
+      - "alembic.ini"
+      - "pytest.ini"
+      - "requirements*.txt"
+      - "setup.bat"
+      - "run.bat"
   pull_request:
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "alembic/**"
+      - "migrations/**"
+      - ".github/workflows/tests.yml"
+      - "alembic.ini"
+      - "pytest.ini"
+      - "requirements*.txt"
+      - "setup.bat"
+      - "run.bat"
   workflow_dispatch:
 
 jobs:

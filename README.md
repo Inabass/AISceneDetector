@@ -140,6 +140,7 @@ python -m pytest tests\test_storage_service.py
 - シーン区間生成のthreshold、gap結合、padding、最大長分割
 - API envelope、request_id、ValidationError形式
 - Feature一覧APIのmetadataレスポンスとvideo_id絞り込み
+- Feedback APIの作成、一覧取得、label validation、segment所属チェック
 
 GitHub Actionsでは `.github/workflows/tests.yml` が `requirements-ci.txt` を使って軽量テストを実行します。CIではCUDA、OpenCLIPモデル本体、ffmpegを使うテストは実行しません。
 

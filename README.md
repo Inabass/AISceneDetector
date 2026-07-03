@@ -116,6 +116,22 @@ python -m app.db.init_db
 
 `Base.metadata.create_all()` には依存していません。DBスキーマは Alembic migration で管理します。既存DBを破壊しない方針で、追加カラムや追加テーブルは migration で反映します。
 
+## 自動テスト
+
+軽量テストはGPU、ffmpeg、OpenCLIPモデル本体に依存しない範囲で実行できます。
+
+```bat
+python -m pytest
+```
+
+特定ファイルだけ実行する場合:
+
+```bat
+python -m pytest tests\test_storage_service.py
+```
+
+`gpu` と `ffmpeg` marker は重い実機テスト用に予約しています。通常の短時間テストでは使いません。
+
 ## 動作確認API
 
 ヘルスチェック:

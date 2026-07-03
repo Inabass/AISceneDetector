@@ -137,6 +137,7 @@ python -m pytest tests\test_storage_service.py
 - StorageService のパス安全化
 - SettingsService の保存とvalidation
 - GpuService のmock CUDA検出、CUDA必須エラー、GPU API envelope
+- VideoToolsService のmock ffmpeg/ffprobe検出、設定パス優先、System API envelope
 - VideoService の相対パス保存、SHA256重複判定、OpenCV unreadable警告、簡易content sniffing
 - JobService の状態遷移、checkpoint、ログ
 - ModelService の学習ジョブ作成、入力validation、二重起動防止

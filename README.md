@@ -132,6 +132,13 @@ python -m pytest tests\test_storage_service.py
 
 `gpu` と `ffmpeg` marker は重い実機テスト用に予約しています。通常の短時間テストでは使いません。
 
+現在の軽量テスト範囲:
+
+- StorageService のパス安全化
+- SettingsService の保存とvalidation
+- JobService の状態遷移、checkpoint、ログ
+- API envelope、request_id、ValidationError形式
+
 ## 動作確認API
 
 ヘルスチェック:

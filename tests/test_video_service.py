@@ -94,7 +94,7 @@ def test_register_training_video_returns_existing_row_for_duplicate_sha256(
     assert getattr(duplicate, "_duplicated_response") is True
     assert getattr(duplicate, "_duplicate_source_video_id") == first.id
     assert db_session.query(TrainingVideo).count() == 1
-    assert list(test_settings.uploads_dir.glob("*second*")) == []
+    assert list(test_settings.upload_dir.glob("*second*")) == []
 
 
 def test_register_training_video_marks_opencv_unreadable_warning(
@@ -137,4 +137,4 @@ def test_register_training_video_rejects_text_like_file(
     assert exc_info.value.error_code == "VALIDATION_ERROR"
     assert "does not look like a video" in exc_info.value.message
     assert db_session.query(TrainingVideo).count() == 0
-    assert list(test_settings.uploads_dir.glob("*fake*")) == []
+    assert list(test_settings.upload_dir.glob("*fake*")) == []

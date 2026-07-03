@@ -139,6 +139,8 @@ python -m pytest tests\test_storage_service.py
 - JobService の状態遷移、checkpoint、ログ
 - API envelope、request_id、ValidationError形式
 
+GitHub Actionsでは `.github/workflows/tests.yml` が `requirements-ci.txt` を使って軽量テストを実行します。CIではCUDA、OpenCLIPモデル本体、ffmpegを使うテストは実行しません。
+
 ## 動作確認API
 
 ヘルスチェック:

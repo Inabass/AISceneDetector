@@ -149,6 +149,8 @@ python -m pytest tests\test_storage_service.py
 
 GitHub Actionsでは `.github/workflows/tests.yml` が `requirements-ci.txt` を使って軽量テストを実行します。CIではCUDA、OpenCLIPモデル本体、ffmpegを使うテストは実行しません。
 
+Actionsは `app/`、`tests/`、`migrations/`、依存関係、起動bat、workflow自身など、テストに影響する差分がある場合だけ自動実行します。READMEやdocsだけの変更では走りません。必要な場合はActions画面から手動実行できます。
+
 ## 動作確認API
 
 ヘルスチェック:
@@ -205,6 +207,62 @@ dir data\previews /s
 ```
 
 `thumbnail_url` と `preview_url` が返っていれば、ブラウザUIからも確認できます。
+
+## Windows最終確認チェックリスト
+
+リリース前や大きめの変更後は、次の順で確認します。
+
+### 1. 起動前
+
+```powershell
+python --version
+python -m pytest
+python -m app.db.migrate
+```
+
+- Python 3.12以上である
+- 軽量テストが通る
+- migrationが成功する
+- 既存DBがある場合もデータを消さずに起動できる
+
+### 2. システム状態
+
+```powershell
+curl.exe "http://127.0.0.1:8000/api/v1/health"
+curl.exe "http://127.0.0.1:8000/api/v1/gpu"
+curl.exe "http://127.0.0.1:8000/api/v1/system/video-tools"
+```
+
+- DBが `ok`
+- CUDAが `cuda_available:true`
+- ffmpeg / ffprobe が両方 `available:true`
+
+### 3. 基本フロー
+
+- `学習` タブで positive 動画を登録する
+- 必要に応じて negative 動画も登録する
+- 特徴量生成ジョブが `succeeded` になる
+- `モデル` タブでモデルを作成する
+- モデル学習ジョブが `succeeded` になり、active versionが付く
+- `検出` タブで対象動画を検出する
+- タイムラインとシーン区間が表示される
+- シーン一覧で `正しい` / `誤検出` / `無視` を登録できる
+- `出力` タブでExportを実行する
+- `data\outputs\exports`、`data\thumbnails`、`data\previews` にファイルができる
+
+### 4. 失敗系
+
+- ffmpeg / ffprobe のパスが間違っている場合に統一エラー形式で返る
+- CUDA無効または利用不可の場合に特徴量抽出・検出が明確に失敗する
+- OpenCVで読めない動画が `WARNING_OPENCV_UNREADABLE` になり、特徴量抽出対象にならない
+- ジョブキャンセル要求後、安全な境界で `cancelled` になる
+- `failed` / `cancelled` ジョブを再試行できる
+
+### 5. 長時間動画
+
+- 長めの動画で全フレームをメモリに保持せず処理できる
+- ジョブ進捗、ログ、キャンセルが確認できる
+- GPUメモリ不足時にジョブが失敗し、ログに理由が残る
 
 ## Web UIでの使い方
 

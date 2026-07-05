@@ -143,6 +143,7 @@ python -m pytest tests\test_storage_service.py
 - VideoToolsService のmock ffmpeg/ffprobe検出、設定パス優先、System API envelope
 - VideoService の相対パス保存、SHA256重複判定、OpenCV unreadable警告、簡易content sniffing
 - FeatureService のOpenCV unreadable / non-ready動画の抽出拒否
+- Feature bulk APIの複数ジョブ作成と動画別validation failure
 - JobService の状態遷移、checkpoint、ログ
 - ModelService の学習ジョブ作成、入力validation、二重起動防止
 - ExportService の出力ジョブ作成、対象segment validation、queued export作成
@@ -295,7 +296,7 @@ http://127.0.0.1:8000/
 
 UIはローカル開発用です。長時間動画ではジョブ完了まで時間がかかるため、ジョブ状態を確認しながら待ってください。
 
-`学習` タブでは複数の動画ファイルを同時に選択して登録できます。UIは並列数を抑えてアップロードし、全体の進捗を表示します。特徴量生成は登録後の一覧から1本ずつ選んで実行します。
+`学習` タブでは複数の動画ファイルを同時に選択して登録できます。UIは並列数を抑えてアップロードし、全体の進捗を表示します。登録後は `未生成の特徴量を一括生成` で、READYかつ成功済みFeatureがない学習動画の特徴量生成ジョブをまとめて作成できます。個別に実行したい場合は、一覧から動画を選んで `特徴量を生成` を押します。
 
 ## PowerShellの注意
 
@@ -352,6 +353,17 @@ curl.exe "http://127.0.0.1:8000/api/v1/training/features?video_id=1"
 
 Web UIでは、`学習` タブの学習動画一覧に最新FeatureのID、status、フレーム数、保存先が表示されます。
 `モデル` タブの `学習材料を確認` では、モデル学習に使えるpositive/negative特徴量数とフレーム数を確認できます。
+
+複数の学習動画に対して特徴量生成ジョブをまとめて作る場合:
+
+```powershell
+Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/api/v1/training/features/bulk" `
+  -ContentType "application/json" `
+  -Body '{"video_ids":[1,2,3],"frame_interval_sec":1.0,"batch_size":16}'
+```
+
+レスポンスには作成できた `jobs` と、動画ごとの `failures` が含まれます。OpenCVで読めない動画やREADYでない動画はジョブを作らずfailureとして返します。
 
 ```powershell
 curl.exe "http://127.0.0.1:8000/api/v1/jobs/1"

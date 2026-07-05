@@ -8,7 +8,14 @@ from app.db.session import get_db
 from app.models.feature import Feature
 from app.models.job import Job
 from app.repositories.job_repository import JobRepository
-from app.schemas.feature import FeatureData, FeatureListResponse
+from app.schemas.feature import (
+    FeatureBulkJobData,
+    FeatureBulkJobFailure,
+    FeatureBulkJobRequest,
+    FeatureBulkJobResponse,
+    FeatureData,
+    FeatureListResponse,
+)
 from app.schemas.job import FeatureJobRequest, JobData, JobResponse
 from app.services.feature_service import FeatureService, run_training_feature_job
 
@@ -52,6 +59,44 @@ def create_training_feature_job(
         background_tasks.add_task(run_training_feature_job, job_id)
     return JobResponse(
         data=to_job_data(job),
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post("/features/bulk", response_model=FeatureBulkJobResponse, status_code=202)
+def create_training_feature_jobs_bulk(
+    payload: FeatureBulkJobRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> FeatureBulkJobResponse:
+    service = FeatureService(db, settings)
+    job_repository = JobRepository(db)
+    jobs: list[JobData] = []
+    failures: list[FeatureBulkJobFailure] = []
+    for video_id in sorted({int(video_id) for video_id in payload.video_ids}):
+        try:
+            job_id = service.create_training_feature_job(
+                video_id=video_id,
+                frame_interval_sec=payload.frame_interval_sec,
+                batch_size=payload.batch_size,
+            )
+            job = job_repository.get(job_id)
+            if job and job.status == "queued":
+                background_tasks.add_task(run_training_feature_job, job_id)
+            jobs.append(to_job_data(job))
+        except Exception as exc:
+            failures.append(
+                FeatureBulkJobFailure(
+                    video_id=video_id,
+                    error_code=getattr(exc, "error_code", exc.__class__.__name__),
+                    message=getattr(exc, "message", str(exc)),
+                    detail=getattr(exc, "detail", None),
+                )
+            )
+    return FeatureBulkJobResponse(
+        data=FeatureBulkJobData(jobs=jobs, failures=failures),
         request_id=getattr(request.state, "request_id", None),
     )
 

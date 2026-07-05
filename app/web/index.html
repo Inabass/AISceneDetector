@@ -345,6 +345,7 @@
         <div class="actions">
           <button id="uploadTraining">学習動画を登録</button>
           <button class="secondary" id="extractFeatures">特徴量を生成</button>
+          <button class="secondary" id="extractMissingFeatures">未生成の特徴量を一括生成</button>
           <button class="secondary" id="loadTrainingVideos">学習動画一覧を更新</button>
         </div>
         <div class="result" id="selectedTrainingResult">選択中の学習動画ID: なし</div>
@@ -815,6 +816,29 @@
         }
       }
 
+      async function pollJobs(jobIds, targetId) {
+        if (!jobIds.length) return [];
+        state.lastJobId = jobIds[jobIds.length - 1];
+        $("jobId").value = state.lastJobId;
+        renderSelectionBar();
+        for (;;) {
+          const jobs = await Promise.all(jobIds.map((jobId) => api(`/api/v1/jobs/${jobId}`)));
+          const finished = jobs.filter((job) => ["succeeded", "failed", "cancelled"].includes(job.status));
+          print(targetId, {
+            total: jobs.length,
+            finished: finished.length,
+            succeeded: jobs.filter((job) => job.status === "succeeded").length,
+            failed: jobs.filter((job) => job.status === "failed").length,
+            cancelled: jobs.filter((job) => job.status === "cancelled").length,
+            jobs,
+          });
+          if (finished.length === jobs.length) {
+            return jobs;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
+      }
+
       async function loadJobs() {
         const jobs = await api("/api/v1/jobs");
         $("jobsList").innerHTML = jobs.map((job) => `
@@ -1180,6 +1204,47 @@
             body: JSON.stringify({ frame_interval_sec: 1.0, batch_size: 16 }),
           });
           await pollJob(data.id, "trainingResult");
+          await loadTrainingVideos();
+          await loadTrainingReadiness();
+        } catch (error) {
+          print("trainingResult", error.message);
+        }
+      });
+
+      $("extractMissingFeatures").addEventListener("click", async () => {
+        try {
+          await loadTrainingVideos();
+          const succeededVideoIds = new Set(
+            state.trainingFeatures
+              .filter((feature) => feature.status === "succeeded")
+              .map((feature) => feature.source_video_id),
+          );
+          const targetVideos = state.trainingVideos.filter((video) => (
+            video.validation_status === "valid"
+            && video.processing_status === "READY"
+            && !succeededVideoIds.has(video.id)
+          ));
+          if (!targetVideos.length) {
+            throw new Error("一括生成対象の学習動画はありません。");
+          }
+          const payload = {
+            video_ids: targetVideos.map((video) => video.id),
+            frame_interval_sec: 1.0,
+            batch_size: 16,
+          };
+          const data = await api("/api/v1/training/features/bulk", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          print("trainingResult", {
+            requested_video_ids: payload.video_ids,
+            job_ids: data.jobs.map((job) => job.id),
+            failures: data.failures,
+          });
+          if (data.jobs.length) {
+            await pollJobs(data.jobs.map((job) => job.id), "trainingResult");
+          }
           await loadTrainingVideos();
           await loadTrainingReadiness();
         } catch (error) {

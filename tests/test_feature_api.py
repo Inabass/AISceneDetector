@@ -33,6 +33,17 @@ def _training_video(label_type: str, filename: str, sha256: str) -> TrainingVide
     )
 
 
+def _training_video_with_status(
+    label_type: str,
+    filename: str,
+    sha256: str,
+    processing_status: str,
+) -> TrainingVideo:
+    video = _training_video(label_type, filename, sha256)
+    video.processing_status = processing_status
+    return video
+
+
 def _feature(video_id: int, cache_key: str, status: str = "succeeded") -> Feature:
     return Feature(
         source_video_id=video_id,
@@ -98,3 +109,51 @@ def test_list_training_features_filters_by_video_id(client, db_session) -> None:
     payload = response.json()
     assert [item["source_video_id"] for item in payload["data"]] == [second.id]
     assert payload["data"][0]["cache_key"] == "cache-second"
+
+
+def test_bulk_feature_jobs_create_jobs_and_report_failures(
+    client,
+    db_session,
+    monkeypatch,
+) -> None:
+    ready = _training_video("positive", "ready.mp4", "d" * 64)
+    unreadable = _training_video_with_status(
+        "positive",
+        "unreadable.mp4",
+        "e" * 64,
+        "WARNING_OPENCV_UNREADABLE",
+    )
+    db_session.add_all([ready, unreadable])
+    db_session.commit()
+    db_session.refresh(ready)
+    db_session.refresh(unreadable)
+    monkeypatch.setattr(
+        "app.services.feature_service.GpuService.require_cuda_available",
+        lambda self: None,
+    )
+    monkeypatch.setattr(
+        "app.api.v1.features.run_training_feature_job",
+        lambda job_id: None,
+    )
+
+    response = client.post(
+        "/api/v1/training/features/bulk",
+        json={
+            "video_ids": [unreadable.id, ready.id, ready.id],
+            "frame_interval_sec": 1.0,
+            "batch_size": 16,
+        },
+    )
+
+    assert response.status_code == 202
+    payload = response.json()
+    assert payload["error"] is None
+    assert len(payload["data"]["jobs"]) == 1
+    job = payload["data"]["jobs"][0]
+    assert job["type"] == "training_feature_extraction"
+    assert job["status"] == "queued"
+    assert len(payload["data"]["failures"]) == 1
+    failure = payload["data"]["failures"][0]
+    assert failure["video_id"] == unreadable.id
+    assert failure["error_code"] == "VALIDATION_ERROR"
+    assert failure["message"] == "Training video is not readable by OpenCV."

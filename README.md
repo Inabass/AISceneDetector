@@ -150,7 +150,7 @@ python -m pytest tests\test_storage_service.py
 - Feature一覧APIのmetadataレスポンスとvideo_id絞り込み
 - Feedback APIの作成、一覧取得、label validation、segment所属チェック
 
-GitHub Actionsでは `.github/workflows/tests.yml` が `requirements-ci.txt` を使って軽量テストを実行します。CIではCUDA、OpenCLIPモデル本体、ffmpegを使うテストは実行しません。
+GitHub Actionsでは `.github/workflows/tests.yml` が `requirements-ci.txt` を使って軽量テストを実行します。CIではCUDA、OpenCLIPモデル本体、ffmpegを使うテストは実行しません。空SQLite DBに対する Alembic migration smoke test も実行します。
 
 Actionsは `app/`、`tests/`、`migrations/`、依存関係、起動bat、workflow自身など、テストに影響する差分がある場合だけ自動実行します。READMEやdocsだけの変更では走りません。必要な場合はActions画面から手動実行できます。
 

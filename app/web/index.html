@@ -162,6 +162,37 @@
         overflow-wrap: anywhere;
         min-height: 38px;
       }
+      .progress {
+        display: none;
+        margin-top: 12px;
+        border: 1px solid #d9dde3;
+        border-radius: 8px;
+        background: #fbfcfd;
+        padding: 10px;
+      }
+      .progress.active {
+        display: block;
+      }
+      .progress-track {
+        width: 100%;
+        height: 12px;
+        overflow: hidden;
+        border-radius: 999px;
+        background: #e5e9ef;
+      }
+      .progress-bar {
+        width: 0%;
+        height: 100%;
+        border-radius: 999px;
+        background: #1f7a5a;
+        transition: width .15s ease;
+      }
+      .progress-text {
+        margin-top: 6px;
+        color: #3c4043;
+        font-size: 12px;
+        line-height: 1.4;
+      }
       .list {
         display: grid;
         gap: 10px;
@@ -316,6 +347,10 @@
           <button class="secondary" id="loadTrainingVideos">学習動画一覧を更新</button>
         </div>
         <div class="result" id="selectedTrainingResult">選択中の学習動画ID: なし</div>
+        <div class="progress" id="trainingUploadProgress" aria-live="polite">
+          <div class="progress-track"><div class="progress-bar" id="trainingUploadProgressBar"></div></div>
+          <div class="progress-text" id="trainingUploadProgressText">アップロード待機中</div>
+        </div>
         <div class="result" id="trainingResult">未実行</div>
         <div class="list" id="trainingVideosList"></div>
       </section>
@@ -422,6 +457,10 @@
           <button class="secondary" id="loadDetections">検出結果を更新</button>
           <button class="secondary" id="loadSegments">選択中のシーンを表示</button>
           <button class="secondary" id="regenerateSegments">選択中のシーンを再生成</button>
+        </div>
+        <div class="progress" id="detectionUploadProgress" aria-live="polite">
+          <div class="progress-track"><div class="progress-bar" id="detectionUploadProgressBar"></div></div>
+          <div class="progress-text" id="detectionUploadProgressText">アップロード待機中</div>
         </div>
         <div class="result" id="detectionResult">未実行</div>
         <div class="list" id="detectionsList"></div>
@@ -534,6 +573,25 @@
         return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
       }
 
+      function setProgress(progressId, percent, message) {
+        const root = $(progressId);
+        const bar = $(`${progressId}Bar`);
+        const text = $(`${progressId}Text`);
+        const clamped = Math.max(0, Math.min(100, Number(percent || 0)));
+        root.classList.add("active");
+        bar.style.width = `${clamped.toFixed(1)}%`;
+        text.textContent = message;
+      }
+
+      function hideProgress(progressId) {
+        const root = $(progressId);
+        const bar = $(`${progressId}Bar`);
+        const text = $(`${progressId}Text`);
+        root.classList.remove("active");
+        bar.style.width = "0%";
+        text.textContent = "アップロード待機中";
+      }
+
       async function api(path, options = {}) {
         const response = await fetch(path, options);
         const payload = await response.json();
@@ -541,6 +599,53 @@
           throw new Error(JSON.stringify(payload.error || payload, null, 2));
         }
         return payload.data;
+      }
+
+      function uploadForm(path, form, progressId) {
+        return new Promise((resolve, reject) => {
+          const request = new XMLHttpRequest();
+          request.open("POST", path);
+          request.responseType = "text";
+          request.upload.addEventListener("loadstart", () => {
+            setProgress(progressId, 0, "アップロードを開始しました。");
+          });
+          request.upload.addEventListener("progress", (event) => {
+            if (event.lengthComputable) {
+              const percent = (event.loaded / event.total) * 100;
+              setProgress(
+                progressId,
+                percent,
+                `アップロード中 ${percent.toFixed(1)}% / ${formatBytes(event.loaded)} / ${formatBytes(event.total)}`,
+              );
+            } else {
+              setProgress(progressId, 0, `アップロード中 ${formatBytes(event.loaded)}`);
+            }
+          });
+          request.upload.addEventListener("load", () => {
+            setProgress(progressId, 100, "アップロード完了。サーバーで検証中です。");
+          });
+          request.addEventListener("load", () => {
+            let payload = null;
+            try {
+              payload = JSON.parse(request.responseText || "{}");
+            } catch (error) {
+              reject(new Error(request.responseText || "APIレスポンスを解析できませんでした。"));
+              return;
+            }
+            if (request.status < 200 || request.status >= 300 || payload.error) {
+              reject(new Error(JSON.stringify(payload.error || payload, null, 2)));
+              return;
+            }
+            resolve(payload.data);
+          });
+          request.addEventListener("error", () => {
+            reject(new Error("アップロード通信に失敗しました。"));
+          });
+          request.addEventListener("abort", () => {
+            reject(new Error("アップロードが中断されました。"));
+          });
+          request.send(form);
+        });
       }
 
       function updateSelectedModel(model) {
@@ -836,18 +941,23 @@
       });
 
       $("uploadTraining").addEventListener("click", async () => {
+        const button = $("uploadTraining");
         try {
           const file = $("trainingFile").files[0];
           if (!file) throw new Error("学習動画を選択してください。");
           const form = new FormData();
           form.append("label_type", $("trainingLabel").value);
           form.append("file", file);
-          const data = await api("/api/v1/training/videos", { method: "POST", body: form });
+          button.disabled = true;
+          setProgress("trainingUploadProgress", 0, `アップロード準備中: ${file.name} / ${formatBytes(file.size)}`);
+          const data = await uploadForm("/api/v1/training/videos", form, "trainingUploadProgress");
           updateSelectedTrainingVideo(data);
           print("trainingResult", data);
           await loadTrainingVideos();
         } catch (error) {
           print("trainingResult", error.message);
+        } finally {
+          button.disabled = false;
         }
       });
 
@@ -1160,6 +1270,7 @@
       }
 
       $("runDetection").addEventListener("click", async () => {
+        const button = $("runDetection");
         try {
           const file = $("detectionFile").files[0];
           if (!file) throw new Error("対象動画を選択してください。");
@@ -1169,12 +1280,16 @@
           form.append("frame_interval_sec", $("frameInterval").value);
           form.append("batch_size", $("batchSize").value);
           form.append("file", file);
-          const data = await api("/api/v1/detections", { method: "POST", body: form });
+          button.disabled = true;
+          setProgress("detectionUploadProgress", 0, `アップロード準備中: ${file.name} / ${formatBytes(file.size)}`);
+          const data = await uploadForm("/api/v1/detections", form, "detectionUploadProgress");
           const job = await pollJob(data.id, "detectionResult");
           await loadDetections();
           print("detectionResult", job);
         } catch (error) {
           print("detectionResult", error.message);
+        } finally {
+          button.disabled = false;
         }
       });
 

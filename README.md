@@ -142,6 +142,7 @@ python -m pytest tests\test_storage_service.py
 - GpuService のmock CUDA検出、CUDA必須エラー、GPU API envelope
 - VideoToolsService のmock ffmpeg/ffprobe検出、設定パス優先、System API envelope
 - VideoService の相対パス保存、SHA256重複判定、OpenCV unreadable警告、簡易content sniffing
+- FeatureService のOpenCV unreadable / non-ready動画の抽出拒否
 - JobService の状態遷移、checkpoint、ログ
 - ModelService の学習ジョブ作成、入力validation、二重起動防止
 - ExportService の出力ジョブ作成、対象segment validation、queued export作成
@@ -408,6 +409,38 @@ Invoke-RestMethod -Method Post `
 モデルバージョンは作成後に変更しません。追加学習や再学習では新しい `v2`、`v3` を作成します。
 
 Web UIでは、`モデル一覧を更新` を押すとモデル一覧が表示されます。active versionがあるモデルには `検出に使う` ボタンが表示され、そのモデルIDが検出タブで使われます。`モデルを確認` を押すとモデルバージョン一覧が表示されます。有効バージョン以外の `ready` なバージョンには `このバージョンに戻す` ボタンが表示され、APIのrollbackを実行できます。
+
+### モデルを育てる運用
+
+このアプリはOpenCLIP本体をfine-tuningするのではなく、固定されたOpenCLIP特徴量を使って、目的シーンに近い特徴量の中心、しきい値、negativeとの差をモデルバージョンとして保存します。
+
+そのため、継続的に精度を上げる場合は、既存バージョンを直接書き換えず、新しいモデルバージョンを作り続けます。
+
+基本方針:
+
+- 正しく拾いたいシーンを `positive` 学習動画として追加する
+- 似ているが拾いたくないシーンを `negative` 学習動画として追加する
+- 検出結果から正しい区間を `positive` feedback にする
+- 誤検出を `negative` feedback にする
+- 判断対象外は `ignore` にする
+- `include_feedback:true` で再学習し、`v2`、`v3` を作る
+- 新しいバージョンで検出し、良ければactiveのまま使う
+- 悪化した場合はrollbackで前のreadyバージョンへ戻す
+
+positiveだけを増やすと似たシーンを広く拾いやすくなります。誤検出を減らすには、目的シーンに近いが違う映像をnegativeとして入れることが重要です。
+
+おすすめの進め方:
+
+1. 少数のpositiveで最初のモデルを作る
+2. 対象動画を検出する
+3. 誤検出をnegative feedbackとして記録する
+4. 正しい検出をpositive feedbackとして記録する
+5. negative学習動画を少し追加する
+6. `include_feedback:true` で再学習する
+7. 同じ対象動画で検出結果を比較する
+8. 良いバージョンをactiveにし、悪いバージョンは使わない
+
+これは厳密な意味の強化学習ではありません。現在の実装では、特徴量ベースの軽量モデルを継続的にバージョン更新する運用です。
 
 確認:
 

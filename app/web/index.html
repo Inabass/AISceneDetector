@@ -338,7 +338,8 @@
             </select>
           </label>
           <label>学習動画
-            <input id="trainingFile" type="file" accept="video/*">
+            <input id="trainingFile" type="file" accept="video/*" multiple>
+            <span class="meta">複数選択できます。登録後、特徴量生成に使う動画を一覧から選びます。</span>
           </label>
         </div>
         <div class="actions">
@@ -601,15 +602,23 @@
         return payload.data;
       }
 
-      function uploadForm(path, form, progressId) {
+      function uploadForm(path, form, progressId, callbacks = {}) {
         return new Promise((resolve, reject) => {
           const request = new XMLHttpRequest();
           request.open("POST", path);
           request.responseType = "text";
           request.upload.addEventListener("loadstart", () => {
-            setProgress(progressId, 0, "アップロードを開始しました。");
+            if (callbacks.onStart) {
+              callbacks.onStart();
+            } else {
+              setProgress(progressId, 0, "アップロードを開始しました。");
+            }
           });
           request.upload.addEventListener("progress", (event) => {
+            if (callbacks.onProgress) {
+              callbacks.onProgress(event);
+              return;
+            }
             if (event.lengthComputable) {
               const percent = (event.loaded / event.total) * 100;
               setProgress(
@@ -622,7 +631,11 @@
             }
           });
           request.upload.addEventListener("load", () => {
-            setProgress(progressId, 100, "アップロード完了。サーバーで検証中です。");
+            if (callbacks.onUploadComplete) {
+              callbacks.onUploadComplete();
+            } else {
+              setProgress(progressId, 100, "アップロード完了。サーバーで検証中です。");
+            }
           });
           request.addEventListener("load", () => {
             let payload = null;
@@ -646,6 +659,75 @@
           });
           request.send(form);
         });
+      }
+
+      async function uploadTrainingFiles(files) {
+        const totalBytes = files.reduce((sum, file) => sum + Number(file.size || 0), 0);
+        const loadedByIndex = new Map(files.map((file, index) => [index, 0]));
+        const results = [];
+        const failures = [];
+        let nextIndex = 0;
+        let completed = 0;
+        const concurrency = Math.min(2, files.length);
+
+        const renderAggregateProgress = (message) => {
+          const loadedBytes = Array.from(loadedByIndex.values()).reduce((sum, value) => sum + value, 0);
+          const percent = totalBytes > 0 ? (loadedBytes / totalBytes) * 100 : 0;
+          setProgress(
+            "trainingUploadProgress",
+            percent,
+            `${message} / ${completed}/${files.length} 完了 / ${formatBytes(loadedBytes)} / ${formatBytes(totalBytes)}`,
+          );
+        };
+
+        const uploadOne = async (file, index) => {
+          const form = new FormData();
+          form.append("label_type", $("trainingLabel").value);
+          form.append("file", file);
+          renderAggregateProgress(`アップロード中: ${file.name}`);
+          try {
+            const data = await uploadForm(
+              "/api/v1/training/videos",
+              form,
+              "trainingUploadProgress",
+              {
+                onProgress: (event) => {
+                  loadedByIndex.set(index, event.loaded || 0);
+                  renderAggregateProgress(`アップロード中: ${file.name}`);
+                },
+                onUploadComplete: () => {
+                  loadedByIndex.set(index, file.size || loadedByIndex.get(index) || 0);
+                  renderAggregateProgress(`検証中: ${file.name}`);
+                },
+              },
+            );
+            results.push(data);
+          } catch (error) {
+            failures.push({ filename: file.name, error: error.message });
+          } finally {
+            completed += 1;
+            loadedByIndex.set(index, file.size || loadedByIndex.get(index) || 0);
+            renderAggregateProgress(`処理中`);
+          }
+        };
+
+        const worker = async () => {
+          for (;;) {
+            const index = nextIndex;
+            nextIndex += 1;
+            if (index >= files.length) return;
+            await uploadOne(files[index], index);
+          }
+        };
+
+        renderAggregateProgress("アップロード準備中");
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        setProgress(
+          "trainingUploadProgress",
+          100,
+          `登録完了: 成功 ${results.length} / 失敗 ${failures.length}`,
+        );
+        return { results, failures };
       }
 
       function updateSelectedModel(model) {
@@ -943,16 +1025,25 @@
       $("uploadTraining").addEventListener("click", async () => {
         const button = $("uploadTraining");
         try {
-          const file = $("trainingFile").files[0];
-          if (!file) throw new Error("学習動画を選択してください。");
-          const form = new FormData();
-          form.append("label_type", $("trainingLabel").value);
-          form.append("file", file);
+          const files = Array.from($("trainingFile").files || []);
+          if (!files.length) throw new Error("学習動画を選択してください。");
           button.disabled = true;
-          setProgress("trainingUploadProgress", 0, `アップロード準備中: ${file.name} / ${formatBytes(file.size)}`);
-          const data = await uploadForm("/api/v1/training/videos", form, "trainingUploadProgress");
-          updateSelectedTrainingVideo(data);
-          print("trainingResult", data);
+          const { results, failures } = await uploadTrainingFiles(files);
+          if (results.length) {
+            updateSelectedTrainingVideo(results[results.length - 1]);
+          }
+          print("trainingResult", {
+            uploaded_count: results.length,
+            failed_count: failures.length,
+            uploaded: results.map((item) => ({
+              id: item.id,
+              label_type: item.label_type,
+              filename: item.original_filename,
+              duplicated: item.duplicated,
+              processing_status: item.processing_status,
+            })),
+            failures,
+          });
           await loadTrainingVideos();
         } catch (error) {
           print("trainingResult", error.message);

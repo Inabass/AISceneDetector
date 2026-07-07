@@ -15,6 +15,7 @@ from app.schemas.detection import (
     DetectionResponse,
     DetectionSegmentData,
     DetectionSegmentListResponse,
+    DetectionSegmentRegenerateRequest,
     DetectionTimelineResponse,
 )
 from app.schemas.job import JobData
@@ -117,10 +118,14 @@ def get_detection_segments(
 def regenerate_detection_segments(
     detection_id: int,
     request: Request,
+    payload: DetectionSegmentRegenerateRequest | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> DetectionSegmentListResponse:
-    segments = DetectionService(db, settings).generate_segments(detection_id)
+    segments = DetectionService(db, settings).generate_segments(
+        detection_id,
+        threshold_override=payload.threshold if payload else None,
+    )
     return DetectionSegmentListResponse(
         data=[to_segment_data(segment) for segment in segments],
         request_id=getattr(request.state, "request_id", None),

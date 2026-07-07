@@ -511,10 +511,17 @@ curl.exe "http://127.0.0.1:8000/api/v1/detections/1/segments"
 
 ```powershell
 Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:8000/api/v1/detections/1/segments/regenerate"
+  -Uri "http://127.0.0.1:8000/api/v1/detections/1/segments/regenerate" `
+  -ContentType "application/json" `
+  -Body '{"threshold":0.86}'
 ```
 
-Web UIでは、`検出` セクションで検出結果を選択してから `選択中のシーンを再生成` を押します。
+Web UIでは、`検出` タブで検出結果を選択すると `検出しすぎ / 少なすぎの調整` が使えます。
+
+- 検出しすぎる場合は `拾いすぎを抑える` でthresholdを上げ、padding/gapを控えめにしてから `保存してシーン再生成` を押します。
+- 検出が少なすぎる場合は `少なすぎを広げる` でthresholdを下げ、padding/gapを広げてから `保存してシーン再生成` を押します。
+- 再生成は保存済みtimelineを使うため、GPU推論や特徴量抽出は再実行しません。
+- thresholdは対象検出結果のtimelineに保存され、タイムラインのしきい値線にも反映されます。
 
 ```text
 AISD_DEFAULT_SMOOTHING_WINDOW_SEC

@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.schemas.common import ApiResponse
 from app.schemas.job import JobData
@@ -40,6 +40,10 @@ class DetectionSegmentData(BaseModel):
     end_frame_index: int | None
     status: str
     metadata: dict[str, object]
+
+
+class DetectionSegmentRegenerateRequest(BaseModel):
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class DetectionResponse(ApiResponse[DetectionData]):

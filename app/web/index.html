@@ -237,6 +237,19 @@
         font-size: 12px;
         line-height: 1.4;
       }
+      .tuning-panel {
+        margin-top: 14px;
+        padding-top: 14px;
+        border-top: 1px solid var(--panel-border);
+      }
+      .tuning-panel h3 {
+        color: var(--ink);
+      }
+      .hint {
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
       .list {
         display: grid;
         gap: 10px;
@@ -503,7 +516,6 @@
           <button id="runDetection">検出を開始</button>
           <button class="secondary" id="loadDetections">検出結果を更新</button>
           <button class="secondary" id="loadSegments">選択中のシーンを表示</button>
-          <button class="secondary" id="regenerateSegments">選択中のシーンを再生成</button>
         </div>
         <div class="progress" id="detectionUploadProgress" aria-live="polite">
           <div class="progress-track"><div class="progress-bar" id="detectionUploadProgressBar"></div></div>
@@ -511,6 +523,37 @@
         </div>
         <div class="result" id="detectionResult">未実行</div>
         <div class="list" id="detectionsList"></div>
+        <div class="tuning-panel">
+          <h3>検出しすぎ / 少なすぎの調整</h3>
+          <p class="hint">thresholdを上げると検出が減り、下げると増えます。gap、padding、durationは保存済みtimelineからシーン区間だけ作り直す設定です。</p>
+          <div class="grid">
+            <label>threshold
+              <input id="tuningThreshold" type="number" min="0" max="1" step="0.01" placeholder="timelineの値">
+            </label>
+            <label>smoothing_window_sec
+              <input id="tuningSmoothingWindow" type="number" min="0" step="0.1">
+            </label>
+            <label>merge_gap_sec
+              <input id="tuningMergeGap" type="number" min="0" step="0.1">
+            </label>
+            <label>padding_sec
+              <input id="tuningPadding" type="number" min="0" step="0.1">
+            </label>
+            <label>min_segment_duration_sec
+              <input id="tuningMinDuration" type="number" min="0" step="0.1">
+            </label>
+            <label>max_segment_duration_sec
+              <input id="tuningMaxDuration" type="number" min="0.1" step="0.5">
+            </label>
+          </div>
+          <div class="actions">
+            <button class="secondary" id="loadTuningSettings">調整値を読み込み</button>
+            <button class="secondary" id="presetFewerDetections">拾いすぎを抑える</button>
+            <button class="secondary" id="presetMoreDetections">少なすぎを広げる</button>
+            <button id="saveTuningAndRegenerate">保存してシーン再生成</button>
+          </div>
+          <div class="result" id="tuningResult">検出結果を選択すると、timelineのthresholdを読み込みます。</div>
+        </div>
         <div class="timeline-panel">
           <h3>タイムライン</h3>
           <canvas class="timeline-canvas" id="timelineCanvas" width="1080" height="260"></canvas>
@@ -618,6 +661,16 @@
         if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
         if (value < 1024 * 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
         return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
+      }
+
+      function clamp(value, min, max) {
+        return Math.max(min, Math.min(max, Number(value)));
+      }
+
+      function setNumberValue(id, value, digits = 2) {
+        const number = Number(value);
+        if (!Number.isFinite(number)) return;
+        $(id).value = number.toFixed(digits);
       }
 
       function setProgress(progressId, percent, message) {
@@ -1040,6 +1093,14 @@
         }
       });
 
+      const tuningSettingInputs = {
+        default_smoothing_window_sec: "tuningSmoothingWindow",
+        default_merge_gap_sec: "tuningMergeGap",
+        default_padding_sec: "tuningPadding",
+        default_min_segment_duration_sec: "tuningMinDuration",
+        default_max_segment_duration_sec: "tuningMaxDuration",
+      };
+
       async function loadSettings() {
         const settings = await api("/api/v1/settings");
         $("settingsGrid").innerHTML = settings.map((item) => `
@@ -1075,6 +1136,84 @@
         await loadSettings();
       }
 
+      async function loadTuningSettings() {
+        const settings = await api("/api/v1/settings");
+        const byKey = Object.fromEntries(settings.map((item) => [item.key, item]));
+        Object.entries(tuningSettingInputs).forEach(([key, inputId]) => {
+          if (byKey[key]) {
+            $(inputId).value = byKey[key].value;
+          }
+        });
+        print("tuningResult", "調整値を読み込みました。");
+      }
+
+      function readTuningSettingsPayload() {
+        const values = {};
+        Object.entries(tuningSettingInputs).forEach(([key, inputId]) => {
+          const value = Number($(inputId).value);
+          if (Number.isFinite(value)) values[key] = value;
+        });
+        return values;
+      }
+
+      function readTuningThreshold() {
+        const rawValue = $("tuningThreshold").value;
+        if (rawValue === "") return null;
+        const value = Number(rawValue);
+        if (!Number.isFinite(value)) return null;
+        return clamp(value, 0, 1);
+      }
+
+      function applyTuningPreset(mode) {
+        const currentThreshold = readTuningThreshold() ?? Number(state.timeline?.threshold ?? 0.5);
+        const currentMergeGap = Number($("tuningMergeGap").value || 0);
+        const currentPadding = Number($("tuningPadding").value || 0);
+        const currentMinDuration = Number($("tuningMinDuration").value || 0);
+        const currentSmoothing = Number($("tuningSmoothingWindow").value || 0);
+
+        if (mode === "fewer") {
+          setNumberValue("tuningThreshold", clamp(currentThreshold + 0.03, 0, 1), 4);
+          setNumberValue("tuningMergeGap", Math.max(0, currentMergeGap - 0.2), 2);
+          setNumberValue("tuningPadding", Math.max(0, currentPadding - 0.1), 2);
+          setNumberValue("tuningMinDuration", currentMinDuration + 0.2, 2);
+          setNumberValue("tuningSmoothingWindow", currentSmoothing + 0.2, 2);
+          print("tuningResult", "拾いすぎを抑える方向に調整しました。保存して再生成してください。");
+          return;
+        }
+
+        setNumberValue("tuningThreshold", clamp(currentThreshold - 0.03, 0, 1), 4);
+        setNumberValue("tuningMergeGap", currentMergeGap + 0.2, 2);
+        setNumberValue("tuningPadding", currentPadding + 0.2, 2);
+        setNumberValue("tuningMinDuration", Math.max(0, currentMinDuration - 0.2), 2);
+        setNumberValue("tuningSmoothingWindow", Math.max(0, currentSmoothing - 0.1), 2);
+        print("tuningResult", "少なすぎを広げる方向に調整しました。保存して再生成してください。");
+      }
+
+      async function saveTuningAndRegenerate() {
+        const detectionId = state.detectionId || Number($("exportDetectionId").value);
+        if (!detectionId) throw new Error("検出結果を選択してください。");
+        const values = readTuningSettingsPayload();
+        await api("/api/v1/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ values }),
+        });
+        const threshold = readTuningThreshold();
+        const segments = await api(`/api/v1/detections/${detectionId}/segments/regenerate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ threshold }),
+        });
+        print("tuningResult", {
+          detection_id: detectionId,
+          threshold,
+          segment_count: segments.length,
+          settings: values,
+        });
+        await loadDetections();
+        await loadSegments();
+      }
+
       $("loadSettings").addEventListener("click", async () => {
         try {
           await loadSettings();
@@ -1088,6 +1227,30 @@
           await saveSettings();
         } catch (error) {
           print("settingsResult", error.message);
+        }
+      });
+
+      $("loadTuningSettings").addEventListener("click", async () => {
+        try {
+          await loadTuningSettings();
+        } catch (error) {
+          print("tuningResult", error.message);
+        }
+      });
+
+      $("presetFewerDetections").addEventListener("click", () => {
+        applyTuningPreset("fewer");
+      });
+
+      $("presetMoreDetections").addEventListener("click", () => {
+        applyTuningPreset("more");
+      });
+
+      $("saveTuningAndRegenerate").addEventListener("click", async () => {
+        try {
+          await saveTuningAndRegenerate();
+        } catch (error) {
+          print("tuningResult", error.message);
         }
       });
 
@@ -1583,24 +1746,6 @@
         }
       });
 
-      $("regenerateSegments").addEventListener("click", async () => {
-        try {
-          const detectionId = state.detectionId || Number($("exportDetectionId").value);
-          const segments = await api(`/api/v1/detections/${detectionId}/segments/regenerate`, {
-            method: "POST",
-          });
-          print("detectionResult", {
-            detection_id: detectionId,
-            regenerated_segment_count: segments.length,
-            segments,
-          });
-          await loadDetections();
-          await loadSegments();
-        } catch (error) {
-          print("detectionResult", error.message);
-        }
-      });
-
       async function loadTimeline(detectionId) {
         try {
           const timeline = await api(`/api/v1/detections/${detectionId}/timeline`);
@@ -1655,6 +1800,7 @@
         );
         const scores = points.map((point) => Number(point.detection_score ?? point.confidence ?? 0));
         const threshold = Number(timeline.threshold ?? 0);
+        setNumberValue("tuningThreshold", threshold, 4);
         const maxScore = Math.max(1, threshold, ...scores);
         const x = (sec) => pad.left + (Math.max(0, Number(sec || 0)) / maxTimestamp) * chartWidth;
         const y = (score) => pad.top + chartHeight - (Math.max(0, Number(score || 0)) / maxScore) * chartHeight;
@@ -1818,6 +1964,7 @@
       loadJobs().catch(() => {});
       loadStorage().catch(() => {});
       loadSettings().catch(() => {});
+      loadTuningSettings().catch(() => {});
       loadModels().catch(() => {});
       loadDetections().catch(() => {});
       loadExports().catch(() => {});

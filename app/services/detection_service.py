@@ -168,6 +168,21 @@ class DetectionService:
         ]
         return timeline
 
+    def _write_timeline_metadata(
+        self,
+        detection: DetectionResult,
+        timeline: dict[str, object],
+    ) -> None:
+        if not detection.timeline_path:
+            return
+        timeline_path = self.storage.resolve_storage_path(detection.timeline_path)
+        persisted = dict(timeline)
+        persisted.pop("segments", None)
+        timeline_path.write_text(
+            json.dumps(persisted, ensure_ascii=True, indent=2),
+            encoding="utf-8",
+        )
+
     def run_detection_job(self, job_id: int) -> None:
         job_service = JobService(self.db)
         job = job_service._require_job(job_id)
@@ -323,7 +338,11 @@ class DetectionService:
         self._ensure_segment_thumbnails(detection, segments)
         return self.repository.list_segments(detection_id)
 
-    def generate_segments(self, detection_id: int) -> list[DetectionSegment]:
+    def generate_segments(
+        self,
+        detection_id: int,
+        threshold_override: float | None = None,
+    ) -> list[DetectionSegment]:
         detection = self.get_detection(detection_id)
         if not detection.timeline_path:
             return []
@@ -333,13 +352,26 @@ class DetectionService:
             with UnitOfWork(self.db):
                 FeedbackRepository(self.db).clear_segment_references(detection.id)
                 self.repository.delete_segments(detection.id)
+                detection.summary_json = json.dumps(
+                    {
+                        "status": detection.status,
+                        "processed_frames": 0,
+                        "positive_frames": 0,
+                        "segment_count": 0,
+                    },
+                    ensure_ascii=True,
+                )
             return []
 
         frame_interval = float(
             timeline.get("frame_interval_sec")
             or self.settings.default_frame_interval_sec
         )
-        threshold = float(timeline.get("threshold"))
+        threshold = (
+            float(threshold_override)
+            if threshold_override is not None
+            else float(timeline.get("threshold"))
+        )
         margin = float(timeline.get("margin") or 0.0)
         settings = self._segment_settings()
         candidates = self._build_segment_candidates(
@@ -382,6 +414,27 @@ class DetectionService:
                 )
                 self.repository.add_segment(segment)
                 saved.append(segment)
+            summary = (
+                json.loads(detection.summary_json)
+                if detection.summary_json
+                else {"status": detection.status}
+            )
+            summary["segment_count"] = len(saved)
+            summary["threshold"] = threshold
+            summary["segment_settings"] = {
+                "smoothing_window_sec": settings.smoothing_window_sec,
+                "merge_gap_sec": settings.merge_gap_sec,
+                "padding_sec": settings.padding_sec,
+                "min_segment_duration_sec": settings.min_segment_duration_sec,
+                "max_segment_duration_sec": settings.max_segment_duration_sec,
+            }
+            detection.summary_json = json.dumps(summary, ensure_ascii=True)
+        timeline["threshold"] = threshold
+        timeline_summary = dict(timeline.get("summary") or {})
+        timeline_summary["segment_count"] = len(candidates)
+        timeline_summary["threshold"] = threshold
+        timeline["summary"] = timeline_summary
+        self._write_timeline_metadata(detection, timeline)
         return self.repository.list_segments(detection.id)
 
     def _ensure_segment_thumbnails(

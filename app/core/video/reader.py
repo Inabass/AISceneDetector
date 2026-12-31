@@ -71,6 +71,36 @@ class OpenCVVideoReader:
             )
             next_timestamp = timestamp_sec + interval_sec
 
+    def iter_frames_range(
+        self, start_sec: float, end_sec: float, interval_sec: float
+    ) -> Iterator[FrameSample]:
+        if interval_sec <= 0:
+            raise ValidationAppError(
+                message="Frame interval must be positive.",
+                detail={"interval_sec": interval_sec},
+            )
+        self.seek(start_sec)
+        next_timestamp = start_sec
+        while True:
+            ok, frame = self.capture.read()
+            if not ok:
+                break
+            timestamp_sec = self.capture.get(self._cv2.CAP_PROP_POS_MSEC) / 1000
+            if timestamp_sec < start_sec - 0.001:
+                continue
+            if timestamp_sec >= end_sec:
+                break
+            if timestamp_sec + 1e-6 < next_timestamp:
+                continue
+            frame_index = int(self.capture.get(self._cv2.CAP_PROP_POS_FRAMES)) - 1
+            rgb_frame = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2RGB)
+            yield FrameSample(
+                frame_index=max(frame_index, 0),
+                timestamp_sec=timestamp_sec,
+                rgb_frame=rgb_frame,
+            )
+            next_timestamp = timestamp_sec + interval_sec
+
     def close(self) -> None:
         self.capture.release()
 

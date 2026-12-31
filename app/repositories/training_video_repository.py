@@ -38,3 +38,16 @@ class TrainingVideoRepository(Repository[TrainingVideo]):
                 .offset(offset)
             ).scalars()
         )
+
+
+    def list_valid_ready(self) -> list[TrainingVideo]:
+        return list(
+            self.db.execute(
+                select(TrainingVideo)
+                .where(
+                    TrainingVideo.validation_status == "valid",
+                    TrainingVideo.processing_status == "READY",
+                )
+                .order_by(TrainingVideo.id.asc())
+            ).scalars()
+        )

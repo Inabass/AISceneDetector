@@ -419,7 +419,7 @@
         <h2>ジョブ</h2>
         <div class="row">
           <label>ジョブID
-            <input id="jobId" type="number" min="1" value="1">
+            <input id="jobId" type="number" min="1" placeholder="未選択">
           </label>
         </div>
         <div class="actions">
@@ -476,7 +476,7 @@
             <input id="modelDescription" value="UIから作成">
           </label>
           <label>モデルID
-            <input id="modelId" type="number" min="1" value="1">
+            <input id="modelId" type="number" min="1" placeholder="未選択">
           </label>
           <label>フィードバック
             <select id="includeFeedback">
@@ -500,16 +500,16 @@
 
       <section class="tab-panel" data-tab-panel="detection">
         <h2>3. 検出</h2>
-        <div class="result" id="selectedModelResult">検出に使うモデルID: 1</div>
+        <div class="result" id="selectedModelResult">検出に使うモデルID: 未選択</div>
         <div class="grid">
           <label>対象動画
             <input id="detectionFile" type="file" accept="video/*">
           </label>
           <label>frame_interval_sec
-            <input id="frameInterval" type="number" min="0.1" step="0.1" value="1.0">
+            <input id="frameInterval" type="number" min="0.1" step="0.1" placeholder="設定値">
           </label>
           <label>batch_size
-            <input id="batchSize" type="number" min="1" step="1" value="16">
+            <input id="batchSize" type="number" min="1" step="1" placeholder="設定値">
           </label>
         </div>
         <div class="actions">
@@ -543,7 +543,7 @@
               <input id="tuningMinDuration" type="number" min="0" step="0.1">
             </label>
             <label>max_segment_duration_sec
-              <input id="tuningMaxDuration" type="number" min="0.1" step="0.5">
+              <input id="tuningMaxDuration" type="number" min="1" step="0.5">
             </label>
           </div>
           <div class="actions">
@@ -566,7 +566,7 @@
         <h2>4. フィードバック</h2>
         <div class="row">
           <label>フィードバック確認対象の検出結果ID
-            <input id="feedbackDetectionId" type="number" min="1" value="1">
+            <input id="feedbackDetectionId" type="number" min="1" placeholder="未選択">
           </label>
         </div>
         <div class="actions">
@@ -580,12 +580,12 @@
         <h2>5. 出力とプレビュー</h2>
         <div class="row">
           <label>検出結果ID
-            <input id="exportDetectionId" type="number" min="1" value="1">
+            <input id="exportDetectionId" type="number" min="1" placeholder="未選択">
           </label>
           <label>mode
             <select id="exportMode">
-              <option value="copy">copy</option>
-              <option value="reencode">reencode</option>
+              <option value="reencode">reencode（正確な境界・低速）</option>
+              <option value="copy">copy（高速・開始位置が前後する場合あり）</option>
             </select>
           </label>
         </div>
@@ -699,6 +699,19 @@
           throw new Error(JSON.stringify(payload.error || payload, null, 2));
         }
         return payload.data;
+      }
+
+      async function apiAllPages(path) {
+        const pageSize = 500;
+        const items = [];
+        for (let offset = 0; ; offset += pageSize) {
+          const separator = path.includes("?") ? "&" : "?";
+          const page = await api(
+            `${path}${separator}limit=${pageSize}&offset=${offset}`,
+          );
+          items.push(...page);
+          if (page.length < pageSize) return items;
+        }
       }
 
       function uploadForm(path, form, progressId, callbacks = {}) {
@@ -838,9 +851,11 @@
         }
         const modelId = Number($("modelId").value);
         const active = state.selectedModel?.active_version;
-        $("selectedModelResult").textContent = active
-          ? `検出に使うモデルID: ${modelId} / ${state.selectedModel.name} / active ${active.version} / threshold=${Number(active.thresholds?.positive ?? 0).toFixed(4)}`
-          : `検出に使うモデルID: ${modelId} / active version未確認`;
+        $("selectedModelResult").textContent = !modelId
+          ? "検出に使うモデルID: 未選択"
+          : active
+            ? `検出に使うモデルID: ${modelId} / ${state.selectedModel.name} / active ${active.version} / threshold=${Number(active.thresholds?.positive ?? 0).toFixed(4)}`
+            : `検出に使うモデルID: ${modelId} / active version未確認`;
         renderSelectionBar();
       }
 
@@ -1024,12 +1039,14 @@
         }
       });
 
-      async function loadStorage() {
+      async function loadStorage(showResult = true) {
         const usage = await api("/api/v1/system/storage");
-        print("storageResult", {
-          storage_root: usage.storage_root,
-          total: formatBytes(usage.total_bytes),
-        });
+        if (showResult) {
+          print("storageResult", {
+            storage_root: usage.storage_root,
+            total: formatBytes(usage.total_bytes),
+          });
+        }
         $("storageList").innerHTML = usage.areas.map((area) => `
           <div class="item">
             <div class="item-header">
@@ -1058,6 +1075,9 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(cleanupPayload(dryRun)),
         });
+        // Refresh the area list without overwriting the cleanup result
+        // (deleted counts / errors) that was just displayed.
+        await loadStorage(false);
         print("storageResult", {
           ...result,
           deleted_bytes_human: formatBytes(result.deleted_bytes),
@@ -1066,7 +1086,6 @@
             total: formatBytes(target.total_bytes),
           })),
         });
-        await loadStorage();
       }
 
       $("loadStorage").addEventListener("click", async () => {
@@ -1124,9 +1143,12 @@
 
       async function saveSettings() {
         const values = {};
-        $("settingsGrid").querySelectorAll("[data-setting-key]").forEach((input) => {
+        for (const input of $("settingsGrid").querySelectorAll("[data-setting-key]")) {
+          if (input.value === "" || !Number.isFinite(Number(input.value))) {
+            throw new Error(`${input.dataset.settingKey} に数値を入力してください。`);
+          }
           values[input.dataset.settingKey] = Number(input.value);
-        });
+        }
         const settings = await api("/api/v1/settings", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -1134,6 +1156,7 @@
         });
         print("settingsResult", settings);
         await loadSettings();
+        await loadTuningSettings();
       }
 
       async function loadTuningSettings() {
@@ -1149,10 +1172,13 @@
 
       function readTuningSettingsPayload() {
         const values = {};
-        Object.entries(tuningSettingInputs).forEach(([key, inputId]) => {
-          const value = Number($(inputId).value);
-          if (Number.isFinite(value)) values[key] = value;
-        });
+        for (const [key, inputId] of Object.entries(tuningSettingInputs)) {
+          const raw = $(inputId).value;
+          if (raw === "" || !Number.isFinite(Number(raw))) {
+            throw new Error(`${key} に数値を入力してください（調整値を読み込んでから保存してください）。`);
+          }
+          values[key] = Number(raw);
+        }
         return values;
       }
 
@@ -1210,6 +1236,7 @@
           segment_count: segments.length,
           settings: values,
         });
+        await loadSettings();
         await loadDetections();
         await loadSegments();
       }
@@ -1293,13 +1320,14 @@
       });
 
       async function loadTrainingVideos() {
-        const [videos, features] = await Promise.all([
-          api("/api/v1/training/videos"),
-          api("/api/v1/training/features"),
+        const [videos, features, readiness] = await Promise.all([
+          apiAllPages("/api/v1/training/videos"),
+          apiAllPages("/api/v1/training/features"),
+          api("/api/v1/training/readiness"),
         ]);
         state.trainingVideos = videos;
         state.trainingFeatures = features;
-        renderTrainingReadiness(videos, features);
+        renderTrainingReadiness(readiness);
         const latestFeatureByVideo = new Map();
         for (const feature of features) {
           if (!latestFeatureByVideo.has(feature.source_video_id)) {
@@ -1353,52 +1381,11 @@
       });
 
       async function loadTrainingReadiness() {
-        const [videos, features] = await Promise.all([
-          api("/api/v1/training/videos"),
-          api("/api/v1/training/features"),
-        ]);
-        state.trainingVideos = videos;
-        state.trainingFeatures = features;
-        return renderTrainingReadiness(videos, features);
+        const readiness = await api("/api/v1/training/readiness");
+        return renderTrainingReadiness(readiness);
       }
 
-      function renderTrainingReadiness(videos, features) {
-        const videoById = new Map(videos.map((video) => [video.id, video]));
-        const latestSucceededByVideo = new Map();
-        for (const feature of features) {
-          if (feature.status !== "succeeded") continue;
-          const video = videoById.get(feature.source_video_id);
-          if (!video || video.validation_status !== "valid" || video.processing_status !== "READY") continue;
-          if (!latestSucceededByVideo.has(feature.source_video_id)) {
-            latestSucceededByVideo.set(feature.source_video_id, feature);
-          }
-        }
-
-        const summary = {
-          positive_feature_count: 0,
-          negative_feature_count: 0,
-          positive_frame_count: 0,
-          negative_frame_count: 0,
-          usable_video_count: latestSucceededByVideo.size,
-          total_feature_count: features.length,
-          warnings: [],
-        };
-        for (const [videoId, feature] of latestSucceededByVideo) {
-          const video = videoById.get(videoId);
-          if (video.label_type === "positive") {
-            summary.positive_feature_count += 1;
-            summary.positive_frame_count += Number(feature.frame_count || 0);
-          } else if (video.label_type === "negative") {
-            summary.negative_feature_count += 1;
-            summary.negative_frame_count += Number(feature.frame_count || 0);
-          }
-        }
-        if (summary.positive_feature_count === 0) {
-          summary.warnings.push("positive特徴量がありません。モデル学習には少なくともpositive特徴量が必要です。");
-        }
-        if (summary.negative_feature_count === 0) {
-          summary.warnings.push("negative特徴量がありません。学習は可能ですが誤検出を抑えにくくなります。");
-        }
+      function renderTrainingReadiness(summary) {
         print("trainingReadinessResult", summary);
         return summary;
       }
@@ -1409,7 +1396,7 @@
           const data = await api(`/api/v1/training/videos/${state.trainingVideoId}/features`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ frame_interval_sec: 1.0, batch_size: 16 }),
+            body: JSON.stringify({}),
           });
           await pollJob(data.id, "trainingResult");
           await loadTrainingVideos();
@@ -1421,32 +1408,16 @@
 
       $("extractMissingFeatures").addEventListener("click", async () => {
         try {
-          await loadTrainingVideos();
-          const succeededVideoIds = new Set(
-            state.trainingFeatures
-              .filter((feature) => feature.status === "succeeded")
-              .map((feature) => feature.source_video_id),
-          );
-          const targetVideos = state.trainingVideos.filter((video) => (
-            video.validation_status === "valid"
-            && video.processing_status === "READY"
-            && !succeededVideoIds.has(video.id)
-          ));
-          if (!targetVideos.length) {
-            throw new Error("一括生成対象の学習動画はありません。");
-          }
-          const payload = {
-            video_ids: targetVideos.map((video) => video.id),
-            frame_interval_sec: 1.0,
-            batch_size: 16,
-          };
-          const data = await api("/api/v1/training/features/bulk", {
+          const data = await api("/api/v1/training/features/bulk-missing", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload),
+            body: JSON.stringify({}),
           });
+          if (!data.requested_video_ids.length) {
+            throw new Error("一括生成対象の学習動画はありません。");
+          }
           print("trainingResult", {
-            requested_video_ids: payload.video_ids,
+            requested_video_ids: data.requested_video_ids,
             job_ids: data.jobs.map((job) => job.id),
             failures: data.failures,
           });
@@ -1641,14 +1612,32 @@
           updateSelectedModel(state.selectedModel);
           const form = new FormData();
           form.append("model_id", String(Number($("modelId").value)));
-          form.append("frame_interval_sec", $("frameInterval").value);
-          form.append("batch_size", $("batchSize").value);
+          // Omit empty values so the configured defaults apply instead
+          // of hardcoded UI values.
+          if ($("frameInterval").value !== "") {
+            form.append("frame_interval_sec", $("frameInterval").value);
+          }
+          if ($("batchSize").value !== "") {
+            form.append("batch_size", $("batchSize").value);
+          }
           form.append("file", file);
           button.disabled = true;
           setProgress("detectionUploadProgress", 0, `アップロード準備中: ${file.name} / ${formatBytes(file.size)}`);
           const data = await uploadForm("/api/v1/detections", form, "detectionUploadProgress");
           const job = await pollJob(data.id, "detectionResult");
-          await loadDetections();
+          const detections = await loadDetections();
+          // Select the detection this job produced; otherwise Export /
+          // Feedback keep targeting whatever was selected before.
+          const created = (detections || []).find((item) => item.job_id === job.id);
+          if (created) {
+            state.detectionId = created.id;
+            $("exportDetectionId").value = created.id;
+            $("feedbackDetectionId").value = created.id;
+            renderSelectionBar();
+            if (job.status === "succeeded") {
+              await loadSegments();
+            }
+          }
           print("detectionResult", job);
         } catch (error) {
           print("detectionResult", error.message);
@@ -1659,6 +1648,7 @@
 
       async function loadDetections() {
         const detections = await api("/api/v1/detections");
+        state.detections = detections;
         $("detectionsList").innerHTML = detections.map((item) => `
           <div class="item">
             <div class="item-header">
@@ -1680,6 +1670,7 @@
             loadSegments();
           });
         });
+        return detections;
       }
 
       $("loadDetections").addEventListener("click", async () => {
@@ -1749,7 +1740,7 @@
       async function loadTimeline(detectionId) {
         try {
           const timeline = await api(`/api/v1/detections/${detectionId}/timeline`);
-          renderTimeline(timeline);
+          renderTimeline(timeline, detectionId);
         } catch (error) {
           $("timelineSummary").textContent = `タイムラインを表示できません: ${error.message}`;
           clearTimelineCanvas();
@@ -1763,8 +1754,13 @@
         context.clearRect(0, 0, canvas.width, canvas.height);
       }
 
-      function renderTimeline(timeline) {
+      function renderTimeline(timeline, detectionId = null) {
         state.timeline = timeline;
+        const syncThreshold =
+          detectionId !== null && detectionId !== state.timelineDetectionId;
+        if (detectionId !== null) {
+          state.timelineDetectionId = detectionId;
+        }
         const points = Array.isArray(timeline.points) ? timeline.points : [];
         const segments = Array.isArray(timeline.segments) ? timeline.segments : [];
         const canvas = $("timelineCanvas");
@@ -1800,7 +1796,11 @@
         );
         const scores = points.map((point) => Number(point.detection_score ?? point.confidence ?? 0));
         const threshold = Number(timeline.threshold ?? 0);
-        setNumberValue("tuningThreshold", threshold, 4);
+        // Only sync the editable threshold when switching detections;
+        // resize/tab redraws must not discard an in-progress edit.
+        if (syncThreshold) {
+          setNumberValue("tuningThreshold", threshold, 4);
+        }
         const maxScore = Math.max(1, threshold, ...scores);
         const x = (sec) => pad.left + (Math.max(0, Number(sec || 0)) / maxTimestamp) * chartWidth;
         const y = (score) => pad.top + chartHeight - (Math.max(0, Number(score || 0)) / maxScore) * chartHeight;

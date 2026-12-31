@@ -1,6 +1,6 @@
 import json
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, Query, BackgroundTasks, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -13,6 +13,7 @@ from app.schemas.feature import (
     FeatureBulkJobFailure,
     FeatureBulkJobRequest,
     FeatureBulkJobResponse,
+    FeatureBulkMissingJobRequest,
     FeatureData,
     FeatureListResponse,
 )
@@ -26,13 +27,15 @@ router = APIRouter(prefix="/training", tags=["features"])
 def list_training_features(
     request: Request,
     video_id: int | None = None,
-    limit: int = 100,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> FeatureListResponse:
     features = FeatureService(db, settings).list_training_features(
         source_video_id=video_id,
         limit=limit,
+        offset=offset,
     )
     return FeatureListResponse(
         data=[to_feature_data(feature) for feature in features],
@@ -71,16 +74,69 @@ def create_training_feature_jobs_bulk(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> FeatureBulkJobResponse:
+    data = _create_bulk_feature_jobs(
+        video_ids=payload.video_ids,
+        frame_interval_sec=payload.frame_interval_sec,
+        batch_size=payload.batch_size,
+        background_tasks=background_tasks,
+        db=db,
+        settings=settings,
+    )
+    return FeatureBulkJobResponse(
+        data=data,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.post(
+    "/features/bulk-missing",
+    response_model=FeatureBulkJobResponse,
+    status_code=202,
+)
+def create_missing_training_feature_jobs_bulk(
+    payload: FeatureBulkMissingJobRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> FeatureBulkJobResponse:
+    # Select targets in the database so videos beyond the first list
+    # page are not silently skipped.
+    video_ids = FeatureService(db, settings).list_missing_feature_video_ids()
+    data = _create_bulk_feature_jobs(
+        video_ids=video_ids,
+        frame_interval_sec=payload.frame_interval_sec,
+        batch_size=payload.batch_size,
+        background_tasks=background_tasks,
+        db=db,
+        settings=settings,
+    )
+    return FeatureBulkJobResponse(
+        data=data,
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+def _create_bulk_feature_jobs(
+    *,
+    video_ids: list[int],
+    frame_interval_sec: float | None,
+    batch_size: int | None,
+    background_tasks: BackgroundTasks,
+    db: Session,
+    settings: Settings,
+) -> FeatureBulkJobData:
     service = FeatureService(db, settings)
     job_repository = JobRepository(db)
+    requested_video_ids = sorted({int(video_id) for video_id in video_ids})
     jobs: list[JobData] = []
     failures: list[FeatureBulkJobFailure] = []
-    for video_id in sorted({int(video_id) for video_id in payload.video_ids}):
+    for video_id in requested_video_ids:
         try:
             job_id = service.create_training_feature_job(
                 video_id=video_id,
-                frame_interval_sec=payload.frame_interval_sec,
-                batch_size=payload.batch_size,
+                frame_interval_sec=frame_interval_sec,
+                batch_size=batch_size,
             )
             job = job_repository.get(job_id)
             if job and job.status == "queued":
@@ -95,11 +151,11 @@ def create_training_feature_jobs_bulk(
                     detail=getattr(exc, "detail", None),
                 )
             )
-    return FeatureBulkJobResponse(
-        data=FeatureBulkJobData(jobs=jobs, failures=failures),
-        request_id=getattr(request.state, "request_id", None),
+    return FeatureBulkJobData(
+        requested_video_ids=requested_video_ids,
+        jobs=jobs,
+        failures=failures,
     )
-
 
 def to_job_data(job: Job | None) -> JobData:
     if job is None:

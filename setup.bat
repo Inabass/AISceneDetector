@@ -45,9 +45,18 @@ if errorlevel 1 exit /b 1
 
 if "%AISD_SKIP_TORCH_INSTALL%"=="" (
     if "!AISD_PYTORCH_INDEX_URL!"=="" set "AISD_PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cu128"
-    echo Installing CUDA PyTorch from !AISD_PYTORCH_INDEX_URL!
-    python -m pip install torch torchvision --index-url "!AISD_PYTORCH_INDEX_URL!"
-    if errorlevel 1 exit /b 1
+    rem A plain "pip install torch" is a no-op when a CPU build is already
+    rem installed (e.g. after a previous AISD_SKIP_TORCH_INSTALL run), so
+    rem verify the installed build is a CUDA build and force-reinstall
+    rem when it is missing or CPU-only.
+    python -c "import torch, sys; sys.exit(0 if torch.version.cuda else 1)" >nul 2>nul
+    if errorlevel 1 (
+        echo Installing CUDA PyTorch from !AISD_PYTORCH_INDEX_URL!
+        python -m pip install --force-reinstall torch torchvision --index-url "!AISD_PYTORCH_INDEX_URL!"
+        if errorlevel 1 exit /b 1
+    ) else (
+        echo CUDA PyTorch is already installed.
+    )
 )
 
 python -m pip install -r requirements.txt

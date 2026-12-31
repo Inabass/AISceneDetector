@@ -31,6 +31,10 @@ class StorageService:
         suffix = Path(name).suffix.lower()
         if stem.upper() in WINDOWS_RESERVED_NAMES:
             stem = f"{stem}_file"
+        # Uploads gain a UUID prefix and exports gain scene suffixes;
+        # an untruncated long name exceeds the Windows 255-char limit
+        # and fails with a raw OSError instead of saving.
+        stem = stem[:120].rstrip(". ") or "uploaded_video"
         return f"{stem}{suffix}" if suffix else stem
 
     def validate_video_extension(self, filename: str) -> str:

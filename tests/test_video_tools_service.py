@@ -100,7 +100,7 @@ def test_video_tools_api_returns_enveloped_status(
 ) -> None:
     monkeypatch.setattr(
         VideoToolsService,
-        "require_available",
+        "all_statuses",
         lambda self: [
             VideoToolStatus(
                 name="ffmpeg",

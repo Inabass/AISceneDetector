@@ -21,14 +21,18 @@ class JobRepository(Repository[Job]):
         return log
 
     def list_logs(self, job_id: int, limit: int = 100) -> list[JobLog]:
-        return list(
+        # Take the most recent logs (failure reasons live at the end),
+        # then present them in chronological order.
+        logs = list(
             self.db.execute(
                 select(JobLog)
                 .where(JobLog.job_id == job_id)
-                .order_by(JobLog.created_at.asc())
+                .order_by(JobLog.id.desc())
                 .limit(limit)
             ).scalars()
         )
+        logs.reverse()
+        return logs
 
     def list_recent(self, limit: int = 50) -> list[Job]:
         return list(
@@ -43,7 +47,9 @@ class JobRepository(Repository[Job]):
                 select(Job)
                 .where(
                     Job.type == job_type,
-                    Job.status.in_(("queued", "running", "cancel_requested", "retrying")),
+                    # "retrying" is a claimed-but-not-executing original job;
+                    # counting it as active would block its own retry.
+                    Job.status.in_(("queued", "running", "cancel_requested")),
                 )
                 .order_by(Job.created_at.desc())
             ).scalars()

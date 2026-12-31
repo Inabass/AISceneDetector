@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.schemas.common import ApiResponse
 
@@ -36,5 +36,5 @@ class JobLogListResponse(ApiResponse[list[JobLogData]]):
 
 
 class FeatureJobRequest(BaseModel):
-    frame_interval_sec: float | None = None
-    batch_size: int | None = None
+    frame_interval_sec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    batch_size: int | None = Field(default=None, ge=1, le=4096)

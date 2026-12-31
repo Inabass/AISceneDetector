@@ -24,11 +24,17 @@ class TrainingVideoRepository(Repository[TrainingVideo]):
             .limit(1)
         ).scalar_one_or_none()
 
-    def list_recent(self, limit: int = 50) -> list[TrainingVideo]:
+    def list_recent(
+        self, limit: int = 50, offset: int = 0
+    ) -> list[TrainingVideo]:
         return list(
             self.db.execute(
                 select(TrainingVideo)
-                .order_by(TrainingVideo.created_at.desc())
+                .order_by(
+                    TrainingVideo.created_at.desc(),
+                    TrainingVideo.id.desc(),
+                )
                 .limit(limit)
+                .offset(offset)
             ).scalars()
         )

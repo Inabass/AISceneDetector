@@ -12,7 +12,7 @@ class TrainingVideo(Base, TimestampMixin):
     original_filename: Mapped[str] = mapped_column(String(512), nullable=False)
     stored_filename: Mapped[str] = mapped_column(String(512), nullable=False)
     path: Mapped[str] = mapped_column(Text, nullable=False)
-    sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
     extension: Mapped[str] = mapped_column(String(16), nullable=False)
 

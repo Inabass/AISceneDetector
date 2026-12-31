@@ -1,3 +1,4 @@
+import os
 import shutil
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -61,7 +62,13 @@ class StorageMaintenanceService:
         targets: list[str] | None = None,
         older_than_hours: int = 24,
     ) -> dict[str, object]:
-        target_names = set(targets or ["temp", "previews", "thumbnails"])
+        # Only an omitted target list means "all"; an explicit empty
+        # list must delete nothing, not everything.
+        target_names = (
+            {"temp", "previews", "thumbnails"}
+            if targets is None
+            else set(targets)
+        )
         unknown = sorted(target_names - self.CLEANUP_TARGETS)
         if unknown:
             raise ValidationAppError(
@@ -85,8 +92,8 @@ class StorageMaintenanceService:
             for target in cleanup_targets:
                 for path in target.paths:
                     try:
-                        if path.is_file():
-                            size = path.stat().st_size
+                        if path.is_symlink() or path.is_file():
+                            size = path.lstat().st_size
                             path.unlink()
                             deleted_file_count += 1
                             deleted_bytes += size
@@ -99,7 +106,7 @@ class StorageMaintenanceService:
                             skipped_file_count += 1
                     except Exception as exc:
                         errors.append(f"{path}: {exc}")
-            self._remove_empty_dirs()
+            self._remove_empty_dirs(target_names)
         return {
             "dry_run": dry_run,
             "targets": [
@@ -138,7 +145,9 @@ class StorageMaintenanceService:
             for path in self._iter_files(safe_root)
             if self._modified_at(path) <= cutoff
         ]
-        total_bytes = sum(path.stat().st_size for path in paths if path.exists())
+        total_bytes = sum(
+            path.lstat().st_size for path in paths if path.exists() or path.is_symlink()
+        )
         return CleanupTarget(name=name, paths=paths, total_bytes=total_bytes)
 
     def _dir_size(self, path: Path) -> tuple[int, int]:
@@ -148,39 +157,56 @@ class StorageMaintenanceService:
         count = 0
         for item in self._iter_files(path):
             try:
-                total += item.stat().st_size
+                total += item.lstat().st_size
                 count += 1
             except OSError:
                 continue
         return total, count
 
     def _iter_files(self, path: Path) -> list[Path]:
-        if not path.exists():
+        if not path.exists() and not path.is_symlink():
             return []
-        if path.is_file():
-            return [self.storage.ensure_under_root(path)]
-        return [
-            self.storage.ensure_under_root(item)
-            for item in path.rglob("*")
-            if item.is_file()
-        ]
+        if path.is_symlink() or path.is_file():
+            return [path]
+        files: list[Path] = []
+        # Never follow symlinks: resolving them used to turn a link
+        # inside previews/ into its target (e.g. an upload or model
+        # file), which cleanup then deleted. Links themselves are
+        # listed so cleanup removes the link, not the target. A link
+        # pointing outside the storage root also no longer breaks
+        # usage/cleanup for the whole area.
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            current = Path(dirpath)
+            for name in list(dirnames):
+                entry = current / name
+                if entry.is_symlink():
+                    files.append(entry)
+                    dirnames.remove(name)
+            for name in filenames:
+                files.append(current / name)
+        return files
 
     def _modified_at(self, path: Path) -> datetime:
-        return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+        return datetime.fromtimestamp(path.lstat().st_mtime, tz=timezone.utc)
 
-    def _remove_empty_dirs(self) -> None:
-        for root in (
-            self.settings.temp_dir,
-            self.settings.previews_dir,
-            self.settings.thumbnails_dir,
-        ):
-            safe_root = self.storage.ensure_under_root(root)
-            for path in sorted(
-                [item for item in safe_root.rglob("*") if item.is_dir()],
-                key=lambda item: len(item.parts),
-                reverse=True,
+    def _remove_empty_dirs(self, target_names: set[str]) -> None:
+        roots = {
+            "temp": self.settings.temp_dir,
+            "previews": self.settings.previews_dir,
+            "thumbnails": self.settings.thumbnails_dir,
+        }
+        for name in target_names:
+            safe_root = self.storage.ensure_under_root(roots[name])
+            if not safe_root.exists():
+                continue
+            for dirpath, dirnames, _filenames in os.walk(
+                safe_root, topdown=False, followlinks=False
             ):
-                try:
-                    path.rmdir()
-                except OSError:
-                    pass
+                for dirname in dirnames:
+                    path = Path(dirpath) / dirname
+                    if path.is_symlink():
+                        continue
+                    try:
+                        path.rmdir()
+                    except OSError:
+                        pass

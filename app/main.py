@@ -30,6 +30,25 @@ WEB_DIR = BASE_DIR / "web"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_development_environment()
+    # Jobs execute in-process, so active jobs from a previous run will
+    # never finish. Fail them so they can be retried instead of staying
+    # queued/running forever (which also blocks new model training).
+    from app.db.session import SessionLocal
+    from app.services.job_service import JobService
+
+    db = SessionLocal()
+    try:
+        recovered = JobService(db).recover_interrupted_jobs()
+        if recovered:
+            logger.warning(
+                "Marked %d interrupted job(s) as failed: %s",
+                len(recovered),
+                recovered,
+            )
+    except Exception:
+        logger.exception("Failed to recover interrupted jobs")
+    finally:
+        db.close()
     logger.info("Application started")
     yield
     logger.info("Application stopped")

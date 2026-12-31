@@ -1,6 +1,6 @@
 import json
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Query, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -40,7 +40,7 @@ def create_feedback(
 @router.get("", response_model=FeedbackListResponse)
 def list_feedback(
     request: Request,
-    limit: int = 100,
+    limit: int = Query(default=100, ge=1, le=500),
     detection_id: int | None = None,
     segment_id: int | None = None,
     label: str | None = None,

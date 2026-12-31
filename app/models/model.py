@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin
@@ -25,6 +25,13 @@ class AiModel(Base, TimestampMixin):
 
 class ModelVersion(Base, TimestampMixin):
     __tablename__ = "model_versions"
+    # Matches migration 0005; without this the ORM metadata disagreed
+    # with the migrated schema (autogenerate would drop the constraint).
+    __table_args__ = (
+        UniqueConstraint(
+            "model_id", "version", name="uq_model_versions_model_version"
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     model_id: Mapped[int] = mapped_column(

@@ -31,7 +31,7 @@ class ExportService:
         self,
         detection_id: int,
         segment_ids: list[int] | None = None,
-        mode: str = "copy",
+        mode: str = "reencode",
     ) -> int:
         if mode not in {"copy", "reencode"}:
             raise ValidationAppError(
@@ -52,15 +52,18 @@ class ExportService:
                 detail={"detection_id": detection_id, "segment_ids": segment_ids},
                 suggested_action="Run detection again or lower the detection threshold.",
             )
-        job = self.job_service.create_job(
-            "export",
-            {
-                "detection_id": detection_id,
-                "segment_ids": [segment.id for segment in segments],
-                "mode": mode,
-            },
-        )
+        # Job and export rows commit together; a crash between separate
+        # commits left a queued job with no export rows.
         with UnitOfWork(self.db):
+            job = self.job_service.create_job(
+                "export",
+                {
+                    "detection_id": detection_id,
+                    "segment_ids": [segment.id for segment in segments],
+                    "mode": mode,
+                },
+                commit=False,
+            )
             for segment in segments:
                 self.export_repository.add(
                     Export(
@@ -96,7 +99,14 @@ class ExportService:
         job = job_service._require_job(job_id)
         params = json.loads(job.params_json or "{}")
         try:
-            job_service.start(job_id, "preparing_export")
+            if not job_service.start(job_id, "preparing_export"):
+                self.db.expire_all()
+                if job_service._require_job(job_id).status == "cancelled":
+                    with UnitOfWork(self.db):
+                        for export in self.export_repository.list_by_job(job_id):
+                            if export.status in {"queued", "running"}:
+                                export.status = "cancelled"
+                return
             detection = self._require_detection(int(params["detection_id"]))
             source_path = self.storage.resolve_storage_path(detection.source_video_path)
             exports = self.export_repository.list_by_job(job_id)
@@ -109,14 +119,26 @@ class ExportService:
             failed = 0
             for index, export in enumerate(exports, start=1):
                 if job_service.is_cancel_requested(job_id):
+                    with UnitOfWork(self.db):
+                        for pending in exports[index - 1 :]:
+                            if pending.status in {"queued", "running"}:
+                                pending.status = "cancelled"
                     job_service.cancel(
                         job_id,
                         {"completed": completed, "failed": failed},
                     )
                     return
-                segment = self._require_segment(int(export.segment_id))
                 try:
-                    output_path = self._output_path(detection, segment, export.mode)
+                    if export.segment_id is None:
+                        raise ValidationAppError(
+                            message="Export segment was replaced by regeneration.",
+                            detail={"export_id": export.id},
+                            suggested_action="Create a new export from the current segments.",
+                        )
+                    segment = self._require_segment(int(export.segment_id))
+                    output_path = self._output_path(
+                        detection, segment, export.mode, export.id
+                    )
                     output_path.parent.mkdir(parents=True, exist_ok=True)
                     command = self._ffmpeg_command(
                         source_path=source_path,
@@ -133,25 +155,36 @@ class ExportService:
                     thumbnail_path = None
                     preview_path = None
                     try:
-                        thumbnail_path = self._thumbnail_path(detection, segment)
-                        preview_path = self._preview_path(detection, segment)
-                        thumbnail_path.parent.mkdir(parents=True, exist_ok=True)
-                        preview_path.parent.mkdir(parents=True, exist_ok=True)
+                        candidate_thumbnail = self._thumbnail_path(
+                            detection, segment, export.id
+                        )
+                        candidate_preview = self._preview_path(
+                            detection, segment, export.id
+                        )
+                        candidate_thumbnail.parent.mkdir(
+                            parents=True, exist_ok=True
+                        )
+                        candidate_preview.parent.mkdir(parents=True, exist_ok=True)
                         self._run_ffmpeg(
                             self._thumbnail_command(
                                 source_path=source_path,
-                                output_path=thumbnail_path,
+                                output_path=candidate_thumbnail,
                                 timestamp_sec=segment.representative_timestamp_sec,
                             )
                         )
+                        # Only link assets this run actually produced; a
+                        # leftover file from an earlier export must not be
+                        # presented as this export's thumbnail/preview.
+                        thumbnail_path = candidate_thumbnail
                         self._run_ffmpeg(
                             self._preview_command(
                                 source_path=source_path,
-                                output_path=preview_path,
+                                output_path=candidate_preview,
                                 start_sec=segment.padded_start_sec,
                                 end_sec=segment.padded_end_sec,
                             )
                         )
+                        preview_path = candidate_preview
                     except Exception as exc:
                         asset_error_message = getattr(exc, "message", str(exc))
                         job_service.log(
@@ -248,13 +281,16 @@ class ExportService:
         detection: DetectionResult,
         segment: DetectionSegment,
         mode: str,
+        export_id: int,
     ) -> Path:
         source_stem = self.storage.safe_filename(Path(detection.source_filename).stem)
         start_ms = int(segment.padded_start_sec * 1000)
         end_ms = int(segment.padded_end_sec * 1000)
+        # Include the export id so re-exporting the same segment does not
+        # overwrite (or, on failure, destroy) the previous export's file.
         filename = (
             f"{source_stem}_scene_{segment.segment_index:03d}_"
-            f"{start_ms}_{end_ms}_{mode}.mp4"
+            f"{start_ms}_{end_ms}_{mode}_export{export_id}.mp4"
         )
         return self.storage.ensure_under_root(
             self.settings.outputs_dir
@@ -267,9 +303,12 @@ class ExportService:
         self,
         detection: DetectionResult,
         segment: DetectionSegment,
+        export_id: int,
     ) -> Path:
         source_stem = self.storage.safe_filename(Path(detection.source_filename).stem)
-        filename = f"{source_stem}_scene_{segment.segment_index:03d}.jpg"
+        filename = (
+            f"{source_stem}_scene_{segment.segment_index:03d}_export{export_id}.jpg"
+        )
         return self.storage.ensure_under_root(
             self.settings.thumbnails_dir / f"detection_{detection.id}" / filename
         )
@@ -278,9 +317,13 @@ class ExportService:
         self,
         detection: DetectionResult,
         segment: DetectionSegment,
+        export_id: int,
     ) -> Path:
         source_stem = self.storage.safe_filename(Path(detection.source_filename).stem)
-        filename = f"{source_stem}_scene_{segment.segment_index:03d}_preview.mp4"
+        filename = (
+            f"{source_stem}_scene_{segment.segment_index:03d}"
+            f"_preview_export{export_id}.mp4"
+        )
         return self.storage.ensure_under_root(
             self.settings.previews_dir / f"detection_{detection.id}" / filename
         )
@@ -405,14 +448,22 @@ class ExportService:
         ]
 
     def _run_ffmpeg(self, command: list[str]) -> None:
-        completed = subprocess.run(
-            command,
-            capture_output=True,
-            check=False,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        try:
+            completed = subprocess.run(
+                command,
+                capture_output=True,
+                check=False,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3600,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ValidationAppError(
+                message="ffmpeg export timed out.",
+                detail={"timeout_sec": 3600},
+                suggested_action="Check the source video or export a shorter segment.",
+            ) from exc
         if completed.returncode != 0:
             raise ValidationAppError(
                 message="ffmpeg export failed.",

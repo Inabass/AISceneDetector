@@ -329,7 +329,7 @@ curl.exe -F label_type=positive -F file=@C:\videos\sample.mp4 http://127.0.0.1:8
 
 `label_type` は `positive` または `negative` です。
 
-同じ動画を再登録した場合は、新規保存せず、既存動画のメタデータを `duplicated: true` 付きで返します。重複判定にはSHA256を使います。
+同じ動画を同じラベルで再登録した場合は、新規保存せず、既存動画のメタデータを `duplicated: true` 付きで返します（既存ファイルが消えている場合は再アップロードで復旧します）。重複判定にはSHA256を使います。同じ動画を反対のラベルで登録しようとすると409エラーになります。
 
 ### 2. 特徴量抽出
 
@@ -363,7 +363,9 @@ Invoke-RestMethod -Method Post `
   -Body '{"video_ids":[1,2,3],"frame_interval_sec":1.0,"batch_size":16}'
 ```
 
-レスポンスには作成できた `jobs` と、動画ごとの `failures` が含まれます。OpenCVで読めない動画やREADYでない動画はジョブを作らずfailureとして返します。
+レスポンスには対象の `requested_video_ids`、作成できた `jobs` と、動画ごとの `failures` が含まれます。OpenCVで読めない動画やREADYでない動画はジョブを作らずfailureとして返します。
+
+学習動画・特徴量の一覧は `limit`（最大500）と `offset` でページングできます。学習材料の集計は一覧の先頭ページではなく、全件を対象にサーバー側で集計する `GET /api/v1/training/readiness` を使います。特徴量が未生成の学習動画を全件まとめて生成する場合は `POST /api/v1/training/features/bulk-missing` を使います。
 
 ```powershell
 curl.exe "http://127.0.0.1:8000/api/v1/jobs/1"
@@ -533,7 +535,7 @@ AISD_DEFAULT_MAX_SEGMENT_DURATION_SEC
 
 ### 6. 動画出力・プレビュー
 
-検出済みシーン区間をffmpegで切り出します。既定は高速な `copy` modeです。正確な境界が必要な場合は `reencode` modeを使います。
+検出済みシーン区間をffmpegで切り出します。既定は境界が正確な `reencode` modeです。高速に切り出したい場合は `copy` modeも選べますが、キーフレーム都合で指定区間より前から始まるなど、開始・終了位置がずれる場合があります。
 
 Exportジョブは、切り出し動画に加えて確認用のサムネイルと軽量プレビューも生成します。
 
@@ -551,7 +553,7 @@ data\previews\detection_<ID>\...
 Invoke-RestMethod -Method Post `
   -Uri "http://127.0.0.1:8000/api/v1/exports" `
   -ContentType "application/json" `
-  -Body '{"detection_id":1,"mode":"copy"}'
+  -Body '{"detection_id":1}'
 ```
 
 特定のシーン区間だけ出力:
@@ -580,7 +582,7 @@ thumbnail_path / thumbnail_url
 preview_path / preview_url
 ```
 
-`copy` modeは高速ですが、キーフレーム都合で開始・終了位置が少しズレる場合があります。境界精度を優先する場合は `reencode` modeを使ってください。
+`copy` modeは高速ですが、キーフレーム都合で開始・終了位置が数秒ずれる場合があります。境界精度を優先する場合は既定の `reencode` modeを使ってください。
 
 ### 7. フィードバック
 
@@ -609,7 +611,7 @@ Invoke-RestMethod -Method Post `
 curl.exe "http://127.0.0.1:8000/api/v1/feedback?detection_id=3"
 ```
 
-Web UIでは、シーン一覧に表示される `正しい` / `誤検出` / `無視` ボタンから登録できます。
+Web UIでは、シーン一覧に表示される `正しい` / `誤検出` / `無視` ボタンから登録できます。同じシーンへの再登録は新規追加ではなくラベルの更新になります。
 
 判断用サムネイルは、シーン一覧の取得時に不足分を自動生成します。保存先は次の通りです。
 
@@ -658,7 +660,7 @@ curl.exe -X POST "http://127.0.0.1:8000/api/v1/jobs/1/retry"
 curl.exe -X POST "http://127.0.0.1:8000/api/v1/jobs/1/cancel"
 ```
 
-キャンセルは即時停止ではなく、処理の安全な境界で反映されます。
+キャンセルは即時停止ではなく、処理の安全な境界で反映されます（開始前のジョブは即時キャンセルされます）。サーバー再起動時に実行中・待機中だったジョブは `INTERRUPTED` として失敗扱いになり、再試行できます。
 
 Web UIでは、`ジョブ` セクションから直近ジョブ、詳細、ログを確認できます。`failed` / `cancelled` のジョブには `再試行` ボタンが表示されます。
 

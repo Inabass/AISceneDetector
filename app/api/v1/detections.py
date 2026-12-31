@@ -1,6 +1,6 @@
 import json
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Query, BackgroundTasks, Depends, File, Form, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -30,9 +30,9 @@ async def create_detection(
     request: Request,
     model_id: int | None = Form(default=None),
     model_version_id: int | None = Form(default=None),
-    frame_interval_sec: float | None = Form(default=None),
-    batch_size: int | None = Form(default=None),
-    threshold: float | None = Form(default=None),
+    frame_interval_sec: float | None = Form(default=None, gt=0),
+    batch_size: int | None = Form(default=None, ge=1, le=4096),
+    threshold: float | None = Form(default=None, ge=0.0, le=1.0),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -58,7 +58,7 @@ async def create_detection(
 @router.get("", response_model=DetectionListResponse)
 def list_detections(
     request: Request,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=500),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> DetectionListResponse:

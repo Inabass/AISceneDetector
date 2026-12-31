@@ -1,8 +1,10 @@
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import quote
 
 import numpy as np
 from fastapi import UploadFile
@@ -10,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, is_cuda_oom
 from app.core.config import Settings, get_settings
-from app.core.errors import NotFoundError, ValidationAppError
+from app.core.errors import ConflictError, NotFoundError, ValidationAppError
 from app.core.video.frame_sampler import FrameSampler
 from app.core.video.probe import FFprobeVideoProbe
 from app.core.video.reader import OpenCVVideoReader
@@ -19,6 +21,7 @@ from app.db.unit_of_work import UnitOfWork
 from app.models.detection import DetectionResult, DetectionSegment
 from app.models.model import ModelVersion
 from app.repositories.detection_repository import DetectionRepository
+from app.repositories.export_repository import ExportRepository
 from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.model_repository import ModelRepository
 from app.services.gpu_service import GpuService
@@ -53,24 +56,31 @@ class DetectionService:
                 message="Upload filename is required.",
                 suggested_action="Upload a video file with a valid file name.",
             )
-        model_version = self._resolve_model_version(model_id, model_version_id)
-        GpuService(self.settings).require_cuda_available()
-
-        interval = frame_interval_sec or float(
-            self.settings_service.get_effective(
-                "default_frame_interval_sec",
-                self.settings.default_frame_interval_sec,
+        # Validate inputs before model/GPU checks so bad parameters are
+        # reported as validation errors regardless of environment.
+        interval = (
+            float(frame_interval_sec)
+            if frame_interval_sec is not None
+            else float(
+                self.settings_service.get_effective(
+                    "default_frame_interval_sec",
+                    self.settings.default_frame_interval_sec,
+                )
             )
         )
-        if interval <= 0:
+        if not math.isfinite(interval) or interval <= 0:
             raise ValidationAppError(
-                message="frame_interval_sec must be positive.",
+                message="frame_interval_sec must be a positive finite number.",
                 detail={"frame_interval_sec": interval},
             )
-        batch = batch_size or int(
-            self.settings_service.get_effective(
-                "default_detection_batch_size",
-                self.settings.default_detection_batch_size,
+        batch = (
+            int(batch_size)
+            if batch_size is not None
+            else int(
+                self.settings_service.get_effective(
+                    "default_detection_batch_size",
+                    self.settings.default_detection_batch_size,
+                )
             )
         )
         if batch <= 0:
@@ -78,6 +88,16 @@ class DetectionService:
                 message="batch_size must be positive.",
                 detail={"batch_size": batch},
             )
+        if threshold is not None and (
+            not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0
+        ):
+            raise ValidationAppError(
+                message="threshold must be between 0.0 and 1.0.",
+                detail={"threshold": threshold},
+            )
+
+        model_version = self._resolve_model_version(model_id, model_version_id)
+        GpuService(self.settings).require_cuda_available()
 
         extension = self.storage.validate_video_extension(upload.filename)
         destination = self.storage.upload_path(upload.filename)
@@ -118,21 +138,24 @@ class DetectionService:
                 status="queued",
                 job_id=None,
             )
+            # Detection row, job row, and their link commit together.
+            # Committing the detection first and failing afterwards used
+            # to leave a queued row whose uploaded file was then deleted
+            # by the except handler below.
             with UnitOfWork(self.db):
                 self.repository.add(detection)
-            self.db.refresh(detection)
-
-            job = self.job_service.create_job(
-                "detection",
-                {
-                    "detection_id": detection.id,
-                    "model_version_id": model_version.id,
-                    "frame_interval_sec": interval,
-                    "batch_size": batch,
-                    "threshold": threshold,
-                },
-            )
-            with UnitOfWork(self.db):
+                self.db.flush()
+                job = self.job_service.create_job(
+                    "detection",
+                    {
+                        "detection_id": detection.id,
+                        "model_version_id": model_version.id,
+                        "frame_interval_sec": interval,
+                        "batch_size": batch,
+                        "threshold": threshold,
+                    },
+                    commit=False,
+                )
                 detection.job_id = job.id
             return job.id
         except Exception:
@@ -190,7 +213,16 @@ class DetectionService:
         timeline_path: Path | None = None
         temp_timeline_path: Path | None = None
         try:
-            job_service.start(job_id, "loading_detection")
+            if not job_service.start(job_id, "loading_detection"):
+                # Cancelled before starting (or a duplicate runner).
+                self.db.expire_all()
+                job = job_service._require_job(job_id)
+                if job.status == "cancelled":
+                    detection = self.get_detection(int(params["detection_id"]))
+                    with UnitOfWork(self.db):
+                        if detection.status in {"queued", "running"}:
+                            detection.status = "cancelled"
+                return
             detection = self.get_detection(int(params["detection_id"]))
             model_version = self._require_model_version(int(params["model_version_id"]))
             model_payload = self._load_model_payload(model_version)
@@ -344,23 +376,35 @@ class DetectionService:
         threshold_override: float | None = None,
     ) -> list[DetectionSegment]:
         detection = self.get_detection(detection_id)
+        if detection.status != "succeeded":
+            raise ValidationAppError(
+                message="Segments can only be generated for a succeeded detection.",
+                detail={"detection_id": detection_id, "status": detection.status},
+                suggested_action="Wait for the detection job to finish.",
+            )
         if not detection.timeline_path:
             return []
+        export_repository = ExportRepository(self.db)
+        if export_repository.has_active_exports(detection.id):
+            raise ConflictError(
+                message="Segments cannot be regenerated while an export is active.",
+                detail={"detection_id": detection_id},
+                suggested_action="Wait for the export job to finish, then regenerate.",
+            )
         timeline = self.read_timeline(detection_id)
         points = timeline.get("points") or []
         if not points:
             with UnitOfWork(self.db):
                 FeedbackRepository(self.db).clear_segment_references(detection.id)
+                export_repository.clear_segment_references(detection.id)
                 self.repository.delete_segments(detection.id)
-                detection.summary_json = json.dumps(
-                    {
-                        "status": detection.status,
-                        "processed_frames": 0,
-                        "positive_frames": 0,
-                        "segment_count": 0,
-                    },
-                    ensure_ascii=True,
+                summary = (
+                    json.loads(detection.summary_json)
+                    if detection.summary_json
+                    else {"status": detection.status}
                 )
+                summary["segment_count"] = 0
+                detection.summary_json = json.dumps(summary, ensure_ascii=True)
             return []
 
         frame_interval = float(
@@ -384,6 +428,10 @@ class DetectionService:
         )
         with UnitOfWork(self.db):
             FeedbackRepository(self.db).clear_segment_references(detection.id)
+            # Exports keep their history/files; only the link to the
+            # replaced segment rows is dropped (deleting segments that
+            # exports still reference violated the foreign key).
+            export_repository.clear_segment_references(detection.id)
             self.repository.delete_segments(detection.id)
             saved = []
             for index, candidate in enumerate(candidates, start=1):
@@ -421,13 +469,7 @@ class DetectionService:
             )
             summary["segment_count"] = len(saved)
             summary["threshold"] = threshold
-            summary["segment_settings"] = {
-                "smoothing_window_sec": settings.smoothing_window_sec,
-                "merge_gap_sec": settings.merge_gap_sec,
-                "padding_sec": settings.padding_sec,
-                "min_segment_duration_sec": settings.min_segment_duration_sec,
-                "max_segment_duration_sec": settings.max_segment_duration_sec,
-            }
+            summary["segment_settings"] = dict(settings)
             detection.summary_json = json.dumps(summary, ensure_ascii=True)
         timeline["threshold"] = threshold
         timeline_summary = dict(timeline.get("summary") or {})
@@ -445,8 +487,15 @@ class DetectionService:
         changed = False
         for segment in segments:
             metadata = json.loads(segment.metadata_json)
-            if metadata.get("thumbnail_path"):
-                continue
+            thumbnail_path = metadata.get("thumbnail_path")
+            if thumbnail_path:
+                try:
+                    if self.storage.resolve_storage_path(
+                        str(thumbnail_path)
+                    ).exists():
+                        continue
+                except Exception:
+                    pass
             metadata.update(
                 self._segment_thumbnail_metadata(
                     detection=detection,
@@ -475,7 +524,7 @@ class DetectionService:
             thumbnail_rel = self.storage.relative_path(thumbnail_path)
             return {
                 "thumbnail_path": thumbnail_rel,
-                "thumbnail_url": f"/media/{thumbnail_rel}",
+                "thumbnail_url": f"/media/{quote(thumbnail_rel)}",
             }
         except Exception as exc:
             return {"thumbnail_error": getattr(exc, "message", str(exc))}
@@ -491,7 +540,7 @@ class DetectionService:
             self.settings.thumbnails_dir
             / "detections"
             / f"detection_{detection.id}"
-            / f"segment_{segment_index:03d}.jpg"
+            / f"segment_{segment_index:03d}_{int(round(timestamp_sec * 1000))}.jpg"
         )
         if thumbnail_path.exists():
             return thumbnail_path
@@ -582,16 +631,19 @@ class DetectionService:
             )
             for range_points in ranges
         ]
-        candidates = [
-            candidate
-            for candidate in candidates
-            if candidate.duration_sec >= settings["min_segment_duration_sec"]
-        ]
+        # Merge first: two short positives separated by a small gap form
+        # one segment, so filtering by min duration beforehand would
+        # drop both even though the merged segment is long enough.
         candidates = self._merge_candidates(
             candidates,
             settings["merge_gap_sec"],
             video_duration,
         )
+        candidates = [
+            candidate
+            for candidate in candidates
+            if candidate.duration_sec >= settings["min_segment_duration_sec"]
+        ]
         return self._split_long_candidates(
             candidates,
             settings["max_segment_duration_sec"],
@@ -617,7 +669,10 @@ class DetectionService:
                 {
                     **point,
                     "smoothed_confidence": value,
-                    "detection_score": max(confidence, value),
+                    # Thresholding uses the smoothed score. Taking
+                    # max(raw, smoothed) kept single-frame spikes alive
+                    # and only ever widened positive ranges.
+                    "detection_score": value if radius else confidence,
                 }
             )
         return smoothed
@@ -746,19 +801,43 @@ class DetectionService:
             chunk_start = candidate.padded_start_sec
             while chunk_start < candidate.padded_end_sec:
                 chunk_end = min(chunk_start + max_duration_sec, candidate.padded_end_sec)
+                chunk_points = [
+                    point
+                    for point in candidate.points
+                    if chunk_start <= float(point["timestamp_sec"]) < chunk_end
+                ]
+                if chunk_points:
+                    chunk_scores = [
+                        float(point["detection_score"]) for point in chunk_points
+                    ]
+                    best = max(
+                        range(len(chunk_points)),
+                        key=lambda index: chunk_scores[index],
+                    )
+                    representative = float(chunk_points[best]["timestamp_sec"])
+                    start_frame = _int_or_none(chunk_points[0].get("frame_index"))
+                    end_frame = _int_or_none(chunk_points[-1].get("frame_index"))
+                else:
+                    # Padding-only chunk: keep the representative inside
+                    # the chunk so its thumbnail shows this range.
+                    representative = (chunk_start + chunk_end) / 2
+                    start_frame = None
+                    end_frame = None
+                raw_start = min(max(candidate.start_sec, chunk_start), chunk_end)
+                raw_end = max(min(candidate.end_sec, chunk_end), raw_start)
                 output.append(
                     _SegmentCandidate(
-                        start_sec=max(candidate.start_sec, chunk_start),
-                        end_sec=min(candidate.end_sec, chunk_end),
+                        start_sec=raw_start,
+                        end_sec=raw_end,
                         padded_start_sec=chunk_start,
                         padded_end_sec=chunk_end,
                         duration_sec=max(0.0, chunk_end - chunk_start),
                         score=candidate.score,
                         max_score=candidate.max_score,
                         average_score=candidate.average_score,
-                        representative_timestamp_sec=candidate.representative_timestamp_sec,
-                        start_frame_index=candidate.start_frame_index,
-                        end_frame_index=candidate.end_frame_index,
+                        representative_timestamp_sec=representative,
+                        start_frame_index=start_frame,
+                        end_frame_index=end_frame,
                         points=candidate.points,
                         metadata={
                             **candidate.metadata,
@@ -892,7 +971,10 @@ class DetectionService:
         return total_size, hasher.hexdigest()
 
     def _validate_content_sniff(self, path: Path, extension: str) -> None:
-        head = path.read_bytes()[:512]
+        # Read only the header; read_bytes() would load the whole
+        # (potentially tens of GB) upload into memory.
+        with path.open("rb") as handle:
+            head = handle.read(512)
         if not head:
             raise ValidationAppError(
                 message="Uploaded file is empty.",

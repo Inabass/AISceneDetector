@@ -7,7 +7,7 @@ from app.schemas.job import JobData
 class ExportRequest(BaseModel):
     detection_id: int
     segment_ids: list[int] | None = None
-    mode: str = Field(default="copy", pattern="^(copy|reencode)$")
+    mode: str = Field(default="reencode", pattern="^(copy|reencode)$")
 
 
 class ExportData(BaseModel):

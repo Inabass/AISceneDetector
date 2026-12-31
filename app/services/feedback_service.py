@@ -46,14 +46,21 @@ class FeedbackService:
                 suggested_action="Wait for the detection job to finish.",
             )
 
-        segment = None
-        if segment_id is not None:
-            segment = self.detection_repository.get_segment(segment_id)
-            if segment is None or segment.detection_result_id != detection.id:
-                raise ValidationAppError(
-                    message="Feedback segment does not belong to the detection result.",
-                    detail={"detection_id": detection_id, "segment_id": segment_id},
-                )
+        if segment_id is None:
+            # Segment-less feedback has no time range, so training would
+            # silently drop it. Reject it instead of recording feedback
+            # that can never be used.
+            raise ValidationAppError(
+                message="segment_id is required for feedback.",
+                detail={"detection_id": detection_id},
+                suggested_action="Select a detected segment to label.",
+            )
+        segment = self.detection_repository.get_segment(segment_id)
+        if segment is None or segment.detection_result_id != detection.id:
+            raise ValidationAppError(
+                message="Feedback segment does not belong to the detection result.",
+                detail={"detection_id": detection_id, "segment_id": segment_id},
+            )
 
         metadata = {
             "purpose": "model_improvement_feedback",
@@ -68,16 +75,33 @@ class FeedbackService:
                 segment.representative_timestamp_sec
             )
 
+        # One feedback row per segment: re-labelling updates the label
+        # instead of stacking duplicates that double-weight training or
+        # leave contradictory positive+negative rows for one segment.
+        existing = self.feedback_repository.get_by_segment(segment.id)
+        if existing is not None:
+            with UnitOfWork(self.db):
+                existing.label = normalized_label
+                existing.source = source.strip()[:64] or "manual"
+                existing.memo = memo.strip() if memo and memo.strip() else None
+                existing.start_sec = segment.start_sec
+                existing.end_sec = segment.end_sec
+                existing.score = segment.score
+                existing.metadata_json = json.dumps(metadata, ensure_ascii=True)
+            self.db.refresh(existing)
+            return existing
+
         feedback = DetectionFeedback(
             detection_result_id=detection.id,
-            segment_id=segment.id if segment else None,
+            segment_id=segment.id,
             model_version_id=detection.model_version_id,
             label=normalized_label,
             source=source.strip()[:64] or "manual",
             memo=memo.strip() if memo and memo.strip() else None,
-            start_sec=segment.padded_start_sec if segment else None,
-            end_sec=segment.padded_end_sec if segment else None,
-            score=segment.score if segment else None,
+            # Raw scene range, not padded: padding is export context.
+            start_sec=segment.start_sec,
+            end_sec=segment.end_sec,
+            score=segment.score,
             metadata_json=json.dumps(metadata, ensure_ascii=True),
         )
         with UnitOfWork(self.db):

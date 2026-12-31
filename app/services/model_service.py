@@ -1,6 +1,8 @@
-import json
-import shutil
 import hashlib
+import json
+import math
+import re
+import shutil
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,6 +98,13 @@ class ModelService:
         feedback_ids: list[int] | None = None,
     ) -> int:
         model = self.get_model(model_id)
+        if threshold is not None and (
+            not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0
+        ):
+            raise ValidationAppError(
+                message="threshold must be between 0.0 and 1.0.",
+                detail={"threshold": threshold},
+            )
         self._ensure_no_active_training_job(model.id)
         normalized_feature_ids = self._normalize_feature_ids(feature_ids)
         normalized_feedback_ids = self._normalize_feedback_ids(feedback_ids)
@@ -160,7 +169,8 @@ class ModelService:
         params = json.loads(job.params_json or "{}")
         temp_dir: Path | None = None
         try:
-            job_service.start(job_id, "collecting_features")
+            if not job_service.start(job_id, "collecting_features"):
+                return
             model = self.get_model(int(params["model_id"]))
             parent_version_id = params.get("parent_version_id")
             requested_threshold = params.get("threshold")
@@ -208,7 +218,7 @@ class ModelService:
             )
             margin = 0.05 if negative_items else 0.0
 
-            version_number = self.model_repository.next_version_number(model.id)
+            version_number = self._next_version_number(model.id)
             version_name = f"v{version_number}"
             temp_dir, final_dir = self._version_paths(model.id, version_name, job_id)
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -336,6 +346,20 @@ class ModelService:
             for feature, video in feature_rows
             if self._feature_manifest_exists(feature)
         ]
+        if feature_ids is None:
+            # Default training uses the latest feature set per video.
+            # Mixing every historical extraction double-weights videos
+            # that were re-extracted and fails outright when extractor
+            # settings changed between extractions. The UI readiness
+            # counts already assume latest-per-video.
+            seen_video_ids: set[int | None] = set()
+            latest_features = []
+            for item in valid_features:
+                if item.source_video_id in seen_video_ids:
+                    continue
+                seen_video_ids.add(item.source_video_id)
+                latest_features.append(item)
+            valid_features = latest_features
         if feature_ids is not None:
             found_ids = {item.feature_id for item in valid_features}
             missing_ids = sorted(set(feature_ids) - found_ids)
@@ -415,6 +439,17 @@ class ModelService:
             )
             if item is not None:
                 items.append(item)
+        if feedback_ids is not None:
+            # Explicitly requested feedback must not silently drop out
+            # (e.g. its detection is no longer succeeded).
+            usable_ids = {item.feedback_id for item in items}
+            missing_ids = sorted(set(feedback_ids) - usable_ids)
+            if missing_ids:
+                raise ValidationAppError(
+                    message="Some requested feedback items are not usable for training.",
+                    detail={"missing_feedback_ids": missing_ids},
+                    suggested_action="Use feedback from succeeded detections.",
+                )
         return items
 
     def _ensure_feedback_feature(
@@ -574,8 +609,10 @@ class ModelService:
         segment: Any | None,
     ) -> list[float]:
         if segment is not None:
-            start = float(segment.padded_start_sec)
-            end = float(segment.padded_end_sec)
+            # Padding is export context, not part of the labelled scene;
+            # sampling it would train on neighbouring content.
+            start = float(segment.start_sec)
+            end = float(segment.end_sec)
             representative = float(segment.representative_timestamp_sec)
         else:
             start = float(feedback.start_sec or 0.0)
@@ -704,6 +741,20 @@ class ModelService:
         if mean is None or std is None:
             return 0.75
         return max(0.1, min(0.95, float(mean) - (2.0 * float(std))))
+
+    def _next_version_number(self, model_id: int) -> int:
+        number = self.model_repository.next_version_number(model_id)
+        model_dir = self.settings.models_dir / f"model_{model_id}"
+        if model_dir.exists():
+            # A previous run can leave a version directory behind without
+            # a DB row (crash after moving artifacts, before commit).
+            # Numbering from DB rows alone then retries the same version
+            # and fails on "directory already exists" forever.
+            for child in model_dir.iterdir():
+                match = re.fullmatch(r"v(\d+)", child.name)
+                if match:
+                    number = max(number, int(match.group(1)) + 1)
+        return number
 
     def _version_paths(
         self,

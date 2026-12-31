@@ -1,4 +1,5 @@
 import json
+import math
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -129,6 +130,10 @@ class SettingsService:
     def set_editable(self, values: dict[str, Any]) -> list[dict[str, Any]]:
         if self.settings is None:
             raise RuntimeError("Settings object is required.")
+        # Validate everything before writing anything: committing key by
+        # key left earlier values saved when a later key was invalid,
+        # even though the request as a whole failed.
+        normalized_values: dict[str, int | float] = {}
         for key, value in values.items():
             metadata = EDITABLE_SETTINGS.get(key)
             if metadata is None:
@@ -137,14 +142,51 @@ class SettingsService:
                     detail={"key": key},
                     suggested_action="Use one of the editable settings keys.",
                 )
-            normalized = self._normalize_value(key, value, metadata)
-            self.set(
-                key=key,
-                value=normalized,
-                editable=True,
-                description=metadata["description"],
-            )
+            normalized_values[key] = self._normalize_value(key, value, metadata)
+        self._validate_segment_duration_pair(normalized_values)
+        with UnitOfWork(self.db):
+            for key, normalized in normalized_values.items():
+                self.repository.upsert(
+                    key=key,
+                    value_json=json.dumps(normalized, ensure_ascii=True),
+                    editable=True,
+                    description=EDITABLE_SETTINGS[key]["description"],
+                )
         return self.list_editable()
+
+    def _validate_segment_duration_pair(
+        self, normalized_values: dict[str, int | float]
+    ) -> None:
+        assert self.settings is not None
+        min_duration = float(
+            normalized_values.get(
+                "default_min_segment_duration_sec",
+                self.get_effective(
+                    "default_min_segment_duration_sec",
+                    self.settings.default_min_segment_duration_sec,
+                ),
+            )
+        )
+        max_duration = float(
+            normalized_values.get(
+                "default_max_segment_duration_sec",
+                self.get_effective(
+                    "default_max_segment_duration_sec",
+                    self.settings.default_max_segment_duration_sec,
+                ),
+            )
+        )
+        if min_duration > max_duration:
+            raise ValidationAppError(
+                message=(
+                    "default_min_segment_duration_sec must not exceed "
+                    "default_max_segment_duration_sec."
+                ),
+                detail={
+                    "default_min_segment_duration_sec": min_duration,
+                    "default_max_segment_duration_sec": max_duration,
+                },
+            )
 
     def _normalize_value(
         self,
@@ -152,16 +194,34 @@ class SettingsService:
         value: Any,
         metadata: dict[str, Any],
     ) -> int | float:
+        if isinstance(value, bool) or value is None:
+            raise ValidationAppError(
+                message="Setting value has invalid type.",
+                detail={"key": key, "value": value, "type": metadata["type"]},
+            )
         try:
-            if metadata["type"] == "int":
-                normalized: int | float = int(value)
-            else:
-                normalized = float(value)
+            numeric = float(value)
         except (TypeError, ValueError) as exc:
             raise ValidationAppError(
                 message="Setting value has invalid type.",
                 detail={"key": key, "value": value, "type": metadata["type"]},
             ) from exc
+        if not math.isfinite(numeric):
+            # NaN passes every range comparison and would be stored as
+            # invalid JSON, then poison downstream calculations.
+            raise ValidationAppError(
+                message="Setting value must be a finite number.",
+                detail={"key": key, "value": str(value)},
+            )
+        if metadata["type"] == "int":
+            if numeric != int(numeric):
+                raise ValidationAppError(
+                    message="Setting value must be an integer.",
+                    detail={"key": key, "value": value},
+                )
+            normalized: int | float = int(numeric)
+        else:
+            normalized = numeric
         if normalized < metadata["min"] or normalized > metadata["max"]:
             raise ValidationAppError(
                 message="Setting value is out of allowed range.",

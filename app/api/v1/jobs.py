@@ -1,10 +1,10 @@
 import json
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, Query, BackgroundTasks, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
-from app.core.errors import ValidationAppError
+from app.core.errors import ConflictError, ValidationAppError
 from app.db.session import get_db
 from app.models.job import Job, JobLog
 from app.repositories.job_repository import JobRepository
@@ -21,7 +21,7 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 @router.get("", response_model=JobListResponse)
 def list_jobs(
     request: Request,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=500),
     db: Session = Depends(get_db),
 ) -> JobListResponse:
     jobs = JobRepository(db).list_recent(limit=limit)
@@ -48,7 +48,7 @@ def get_job(
 def get_job_logs(
     job_id: int,
     request: Request,
-    limit: int = 100,
+    limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
 ) -> JobLogListResponse:
     repository = JobRepository(db)
@@ -78,7 +78,22 @@ def retry_job(
             suggested_action="Wait for the active job to finish or start a new operation.",
         )
     params = _job_params(original)
-    new_job_id = _create_retry_job(original.type, params, db, settings)
+    # Claim the original job atomically so a double-click / second tab
+    # cannot start two retries of the same job.
+    job_service = JobService(db)
+    original_status = job_service.claim_retry(job_id)
+    if original_status is None:
+        raise ConflictError(
+            message="This job has already been retried.",
+            detail={"job_id": job_id},
+            suggested_action="Check the job list for the retry job.",
+        )
+    try:
+        new_job_id = _create_retry_job(original.type, params, db, settings)
+    except Exception:
+        job_service.revert_retry_claim(job_id, original_status)
+        raise
+    db.expire_all()
     new_job = repository.get(new_job_id)
     if new_job and new_job.status == "queued":
         _schedule_retry_job(new_job.type, new_job.id, background_tasks)
@@ -120,6 +135,22 @@ def _create_retry_job(
     db: Session,
     settings: Settings,
 ) -> int:
+    try:
+        return _create_retry_job_inner(job_type, params, db, settings)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValidationAppError(
+            message="Job parameters are incomplete and cannot be retried.",
+            detail={"job_type": job_type},
+            suggested_action="Start the operation again from the original screen.",
+        ) from exc
+
+
+def _create_retry_job_inner(
+    job_type: str,
+    params: dict[str, object],
+    db: Session,
+    settings: Settings,
+) -> int:
     if job_type == "training_feature_extraction":
         return FeatureService(db, settings).create_training_feature_job(
             video_id=int(params["video_id"]),
@@ -146,23 +177,36 @@ def _create_retry_job(
             else None,
         )
     if job_type == "detection":
-        return JobService(db).create_job(
-            "detection",
-            {
-                "detection_id": int(params["detection_id"]),
-                "model_version_id": int(params["model_version_id"]),
-                "frame_interval_sec": float(params["frame_interval_sec"]),
-                "batch_size": int(params["batch_size"]),
-                "threshold": params.get("threshold"),
-            },
-        ).id
+        from app.db.unit_of_work import UnitOfWork
+        from app.repositories.detection_repository import DetectionRepository
+
+        detection_id = int(params["detection_id"])
+        with UnitOfWork(db):
+            job = JobService(db).create_job(
+                "detection",
+                {
+                    "detection_id": detection_id,
+                    "model_version_id": int(params["model_version_id"]),
+                    "frame_interval_sec": float(params["frame_interval_sec"]),
+                    "batch_size": int(params["batch_size"]),
+                    "threshold": params.get("threshold"),
+                },
+                commit=False,
+            )
+            detection = DetectionRepository(db).get(detection_id)
+            if detection is not None:
+                # Point the detection at the retry job; otherwise it
+                # keeps showing the old job and failed/cancelled state.
+                detection.job_id = job.id
+                detection.status = "queued"
+        return job.id
     if job_type == "export":
         return ExportService(db, settings).create_export_job(
             detection_id=int(params["detection_id"]),
             segment_ids=[int(value) for value in params["segment_ids"]]
             if params.get("segment_ids") is not None
             else None,
-            mode=str(params.get("mode") or "copy"),
+            mode=str(params.get("mode") or "reencode"),
         )
     raise ValidationAppError(
         message="This job type cannot be retried.",

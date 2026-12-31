@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models.feature import Feature
@@ -29,13 +29,89 @@ class FeatureRepository(Repository[Feature]):
         self,
         source_video_id: int | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[Feature]:
         statement = select(Feature).where(Feature.kind == "training_frame_features")
         if source_video_id is not None:
             statement = statement.where(Feature.source_video_id == source_video_id)
         return list(
             self.db.execute(
-                statement.order_by(Feature.created_at.desc()).limit(limit)
+                statement.order_by(
+                    Feature.created_at.desc(),
+                    Feature.id.desc(),
+                )
+                .limit(limit)
+                .offset(offset)
+            ).scalars()
+        )
+
+    def training_readiness(self) -> dict[str, int]:
+        """Aggregate over every video, not just the first list page.
+
+        Readiness counts the latest succeeded feature per valid, ready
+        video, matching what default model training uses.
+        """
+        latest_feature_ids = (
+            select(func.max(Feature.id))
+            .where(
+                Feature.kind == "training_frame_features",
+                Feature.status == "succeeded",
+            )
+            .group_by(Feature.source_video_id)
+        )
+        rows = self.db.execute(
+            select(
+                TrainingVideo.label_type,
+                func.count(Feature.id),
+                func.coalesce(func.sum(Feature.frame_count), 0),
+            )
+            .join(TrainingVideo, TrainingVideo.id == Feature.source_video_id)
+            .where(
+                Feature.id.in_(latest_feature_ids),
+                TrainingVideo.validation_status == "valid",
+                TrainingVideo.processing_status == "READY",
+            )
+            .group_by(TrainingVideo.label_type)
+        ).all()
+        by_label = {
+            label: (int(count), int(frame_count))
+            for label, count, frame_count in rows
+        }
+        positive_count, positive_frames = by_label.get("positive", (0, 0))
+        negative_count, negative_frames = by_label.get("negative", (0, 0))
+        total_feature_count = int(
+            self.db.execute(
+                select(func.count(Feature.id)).where(
+                    Feature.kind == "training_frame_features"
+                )
+            ).scalar_one()
+        )
+        return {
+            "positive_feature_count": positive_count,
+            "negative_feature_count": negative_count,
+            "positive_frame_count": positive_frames,
+            "negative_frame_count": negative_frames,
+            "usable_video_count": positive_count + negative_count,
+            "total_feature_count": total_feature_count,
+            "missing_feature_video_count": len(
+                self.list_missing_feature_video_ids()
+            ),
+        }
+
+    def list_missing_feature_video_ids(self) -> list[int]:
+        succeeded_video_ids = select(Feature.source_video_id).where(
+            Feature.kind == "training_frame_features",
+            Feature.status == "succeeded",
+        )
+        return list(
+            self.db.execute(
+                select(TrainingVideo.id)
+                .where(
+                    TrainingVideo.validation_status == "valid",
+                    TrainingVideo.processing_status == "READY",
+                    TrainingVideo.id.not_in(succeeded_video_ids),
+                )
+                .order_by(TrainingVideo.id.asc())
             ).scalars()
         )
 

@@ -3,10 +3,11 @@ import json
 from pathlib import Path
 
 from fastapi import UploadFile
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.core.errors import ValidationAppError
+from app.core.errors import ConflictError, ValidationAppError
 from app.core.video.metadata import VideoMetadata
 from app.core.video.probe import FFprobeVideoProbe
 from app.core.video.reader import OpenCVVideoReader
@@ -46,11 +47,9 @@ class VideoService:
         file_size, sha256 = await self._save_upload(upload, destination)
         duplicate = self.repository.get_by_sha256(sha256)
         if duplicate is not None:
-            if destination.exists():
-                destination.unlink()
-            setattr(duplicate, "_duplicated_response", True)
-            setattr(duplicate, "_duplicate_source_video_id", duplicate.id)
-            return duplicate
+            return self._handle_duplicate(
+                duplicate, destination, label_type, file_size
+            )
 
         try:
             self._validate_content_sniff(destination, extension)
@@ -90,8 +89,19 @@ class VideoService:
                 duplicate_of_video_id=None,
             )
 
-            with UnitOfWork(self.db):
-                self.repository.add(video)
+            try:
+                with UnitOfWork(self.db):
+                    self.repository.add(video)
+            except IntegrityError:
+                # A concurrent upload of the same file won the race
+                # (sha256 is unique). Treat this as a duplicate.
+                self.db.rollback()
+                duplicate = self.repository.get_by_sha256(sha256)
+                if duplicate is None:
+                    raise
+                return self._handle_duplicate(
+                    duplicate, destination, label_type, file_size
+                )
             self.db.refresh(video)
             return video
         except Exception:
@@ -99,8 +109,51 @@ class VideoService:
                 destination.unlink()
             raise
 
-    def list_training_videos(self, limit: int = 50) -> list[TrainingVideo]:
-        return self.repository.list_recent(limit)
+    def _handle_duplicate(
+        self,
+        duplicate: TrainingVideo,
+        destination: Path,
+        label_type: str,
+        file_size: int,
+    ) -> TrainingVideo:
+        if duplicate.label_type != label_type:
+            # Silently returning the existing row would register the
+            # video under the opposite label from what was requested.
+            if destination.exists():
+                destination.unlink()
+            raise ConflictError(
+                message=(
+                    "This video is already registered with a different label."
+                ),
+                detail={
+                    "video_id": duplicate.id,
+                    "existing_label_type": duplicate.label_type,
+                    "requested_label_type": label_type,
+                },
+                suggested_action=(
+                    "The same file cannot be both positive and negative. "
+                    "Use a different clip for the other label."
+                ),
+            )
+        existing_path = self.storage.resolve_storage_path(duplicate.path)
+        if existing_path.exists():
+            if destination.exists():
+                destination.unlink()
+        else:
+            # The registered file is gone; keep the new upload so
+            # re-uploading actually repairs the registration.
+            with UnitOfWork(self.db):
+                duplicate.path = self.storage.relative_path(destination)
+                duplicate.stored_filename = destination.name
+                duplicate.file_size = file_size
+        setattr(duplicate, "_duplicated_response", True)
+        setattr(duplicate, "_duplicate_source_video_id", duplicate.id)
+        return duplicate
+
+    def list_training_videos(
+        self, limit: int = 50, offset: int = 0
+    ) -> list[TrainingVideo]:
+        return self.repository.list_recent(limit, offset)
 
     async def _save_upload(self, upload: UploadFile, destination: Path) -> tuple[int, str]:
         hasher = hashlib.sha256()
@@ -160,7 +213,8 @@ class VideoService:
         )
 
     def _validate_content_sniff(self, path: Path, extension: str) -> None:
-        head = path.read_bytes()[:512]
+        with path.open("rb") as handle:
+            head = handle.read(512)
         if not head:
             raise ValidationAppError(
                 message="Uploaded file is empty.",

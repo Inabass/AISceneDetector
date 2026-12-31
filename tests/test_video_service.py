@@ -87,7 +87,7 @@ def test_register_training_video_returns_existing_row_for_duplicate_sha256(
         service.register_training_video(_upload("first.mp4", content), "positive")
     )
     duplicate = asyncio.run(
-        service.register_training_video(_upload("second.mp4", content), "negative")
+        service.register_training_video(_upload("second.mp4", content), "positive")
     )
 
     assert duplicate.id == first.id

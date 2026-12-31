@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.schemas.common import ApiResponse
 from app.schemas.job import JobData
@@ -26,8 +26,28 @@ class FeatureListResponse(ApiResponse[list[FeatureData]]):
 
 class FeatureBulkJobRequest(BaseModel):
     video_ids: list[int]
-    frame_interval_sec: float | None = None
-    batch_size: int | None = None
+    frame_interval_sec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    batch_size: int | None = Field(default=None, ge=1, le=4096)
+
+
+class FeatureBulkMissingJobRequest(BaseModel):
+    frame_interval_sec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    batch_size: int | None = Field(default=None, ge=1, le=4096)
+
+
+class TrainingReadinessData(BaseModel):
+    positive_feature_count: int
+    negative_feature_count: int
+    positive_frame_count: int
+    negative_frame_count: int
+    usable_video_count: int
+    total_feature_count: int
+    missing_feature_video_count: int
+    warnings: list[str]
+
+
+class TrainingReadinessResponse(ApiResponse[TrainingReadinessData]):
+    pass
 
 
 class FeatureBulkJobFailure(BaseModel):
@@ -38,6 +58,7 @@ class FeatureBulkJobFailure(BaseModel):
 
 
 class FeatureBulkJobData(BaseModel):
+    requested_video_ids: list[int] = Field(default_factory=list)
     jobs: list[JobData]
     failures: list[FeatureBulkJobFailure]
 

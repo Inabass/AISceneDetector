@@ -1,6 +1,7 @@
 import json
+from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, Query, BackgroundTasks, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -47,7 +48,7 @@ def create_export(
 @router.get("", response_model=ExportListResponse)
 def list_exports(
     request: Request,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=500),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> ExportListResponse:
@@ -95,7 +96,9 @@ def to_export_data(export: Export) -> ExportData:
 def to_media_url(path: str | None) -> str | None:
     if not path:
         return None
-    return f"/media/{path}"
+    # Filenames may contain '#', '?' or spaces, which would otherwise
+    # truncate the URL at the fragment/query delimiter.
+    return f"/media/{quote(path)}"
 
 
 def to_job_data(job: Job | None) -> JobData:

@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models.export import Export
@@ -28,4 +28,24 @@ class ExportRepository(Repository[Export]):
             self.db.execute(
                 select(Export).order_by(Export.created_at.desc()).limit(limit)
             ).scalars()
+        )
+
+    def has_active_exports(self, detection_id: int) -> bool:
+        return (
+            self.db.execute(
+                select(Export.id)
+                .where(
+                    Export.detection_result_id == detection_id,
+                    Export.status.in_(("queued", "running")),
+                )
+                .limit(1)
+            ).scalar_one_or_none()
+            is not None
+        )
+
+    def clear_segment_references(self, detection_id: int) -> None:
+        self.db.execute(
+            update(Export)
+            .where(Export.detection_result_id == detection_id)
+            .values(segment_id=None)
         )

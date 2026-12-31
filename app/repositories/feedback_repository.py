@@ -16,6 +16,14 @@ class FeedbackRepository(Repository[DetectionFeedback]):
     def get(self, feedback_id: int) -> DetectionFeedback | None:
         return self.db.get(DetectionFeedback, feedback_id)
 
+    def get_by_segment(self, segment_id: int) -> DetectionFeedback | None:
+        return self.db.execute(
+            select(DetectionFeedback)
+            .where(DetectionFeedback.segment_id == segment_id)
+            .order_by(DetectionFeedback.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+
     def list_recent(
         self,
         limit: int = 100,

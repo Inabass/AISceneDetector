@@ -117,8 +117,9 @@ def test_create_and_list_segment_feedback(
     assert data["label"] == "positive"
     assert data["source"] == "test"
     assert data["memo"] == "good match"
-    assert data["start_sec"] == 0.5
-    assert data["end_sec"] == 2.5
+    # Raw scene range, not the padded export range.
+    assert data["start_sec"] == 1.0
+    assert data["end_sec"] == 2.0
     assert data["score"] == 0.82
     assert data["metadata"]["segment_index"] == 1
     assert data["metadata"]["source_sha256"] == detection.source_sha256

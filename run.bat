@@ -17,12 +17,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
-set "AISD_HOST=%AISD_HOST%"
+rem Honor AISD_HOST / AISD_PORT from .env as well as the environment;
+rem the app itself reads .env, so ignoring it here made the documented
+rem setting silently ineffective for the listening socket.
+if "%AISD_HOST%"=="" if exist .env (
+    for /f "usebackq tokens=1,* delims==" %%A in (".env") do (
+        if /i "%%A"=="AISD_HOST" set "AISD_HOST=%%B"
+    )
+)
 if "%AISD_HOST%"=="" set "AISD_HOST=127.0.0.1"
 
-set "AISD_PORT=%AISD_PORT%"
+if "%AISD_PORT%"=="" if exist .env (
+    for /f "usebackq tokens=1,* delims==" %%A in (".env") do (
+        if /i "%%A"=="AISD_PORT" set "AISD_PORT=%%B"
+    )
+)
 if "%AISD_PORT%"=="" set "AISD_PORT=8000"
 
-python -m uvicorn app.main:app --host %AISD_HOST% --port %AISD_PORT%
+python -m uvicorn app.main:app --host "%AISD_HOST%" --port "%AISD_PORT%"
 
 endlocal

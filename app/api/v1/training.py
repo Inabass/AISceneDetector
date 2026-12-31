@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
+from fastapi import APIRouter, Query, Depends, File, Form, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -9,6 +9,8 @@ from app.schemas.video import (
     TrainingVideoListResponse,
     TrainingVideoResponse,
 )
+from app.schemas.feature import TrainingReadinessData, TrainingReadinessResponse
+from app.services.feature_service import FeatureService
 from app.services.video_service import VideoService
 
 router = APIRouter(prefix="/training", tags=["training"])
@@ -32,13 +34,27 @@ async def upload_training_video(
 @router.get("/videos", response_model=TrainingVideoListResponse)
 def list_training_videos(
     request: Request,
-    limit: int = 50,
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> TrainingVideoListResponse:
-    videos = VideoService(db, settings).list_training_videos(limit)
+    videos = VideoService(db, settings).list_training_videos(limit, offset)
     return TrainingVideoListResponse(
         data=[to_training_video_data(video) for video in videos],
+        request_id=getattr(request.state, "request_id", None),
+    )
+
+
+@router.get("/readiness", response_model=TrainingReadinessResponse)
+def training_readiness(
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> TrainingReadinessResponse:
+    summary = FeatureService(db, settings).training_readiness()
+    return TrainingReadinessResponse(
+        data=TrainingReadinessData(**summary),
         request_id=getattr(request.state, "request_id", None),
     )
 

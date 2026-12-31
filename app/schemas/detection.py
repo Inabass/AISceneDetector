@@ -43,7 +43,7 @@ class DetectionSegmentData(BaseModel):
 
 
 class DetectionSegmentRegenerateRequest(BaseModel):
-    threshold: float | None = Field(default=None, ge=0.0, le=1.0)
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
 
 
 class DetectionResponse(ApiResponse[DetectionData]):

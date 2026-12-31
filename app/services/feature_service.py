@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -39,24 +40,49 @@ class FeatureService:
         batch_size: int | None = None,
     ) -> int:
         video = self._require_extractable_video(video_id)
-        GpuService(self.settings).require_cuda_available()
 
-        interval = frame_interval_sec or float(
-            self.settings_service.get_effective(
-                "default_frame_interval_sec",
-                self.settings.default_frame_interval_sec,
+        interval = (
+            float(frame_interval_sec)
+            if frame_interval_sec is not None
+            else float(
+                self.settings_service.get_effective(
+                    "default_frame_interval_sec",
+                    self.settings.default_frame_interval_sec,
+                )
             )
         )
-        batch = batch_size or int(
-            self.settings_service.get_effective(
-                "default_training_batch_size",
-                self.settings.default_training_batch_size,
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValidationAppError(
+                message="frame_interval_sec must be a positive finite number.",
+                detail={"frame_interval_sec": interval},
+            )
+        batch = (
+            int(batch_size)
+            if batch_size is not None
+            else int(
+                self.settings_service.get_effective(
+                    "default_training_batch_size",
+                    self.settings.default_training_batch_size,
+                )
             )
         )
+        if batch <= 0:
+            raise ValidationAppError(
+                message="batch_size must be positive.",
+                detail={"batch_size": batch},
+            )
         cache_key = self.cache_key(video, interval)
         cached = self.feature_repository.get_succeeded_by_cache_key(cache_key)
         if cached is not None and not self._is_cache_valid(cached):
             cached = None
+        if cached is None:
+            # Two jobs for the same cache key write to identical chunk and
+            # manifest paths and corrupt each other. Return the active
+            # job instead of starting a second extraction.
+            active = self._active_job_for_cache_key(cache_key)
+            if active is not None:
+                return active
+            GpuService(self.settings).require_cuda_available()
         job = self.job_service.create_job(
             "training_feature_extraction",
             {
@@ -78,11 +104,34 @@ class FeatureService:
         self,
         source_video_id: int | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> list[Feature]:
         return self.feature_repository.list_training_features(
             source_video_id=source_video_id,
             limit=limit,
+            offset=offset,
         )
+
+    def training_readiness(self) -> dict[str, object]:
+        summary: dict[str, object] = dict(
+            self.feature_repository.training_readiness()
+        )
+        warnings: list[str] = []
+        if summary["positive_feature_count"] == 0:
+            warnings.append(
+                "positive特徴量がありません。"
+                "モデル学習には少なくともpositive特徴量が必要です。"
+            )
+        if summary["negative_feature_count"] == 0:
+            warnings.append(
+                "negative特徴量がありません。"
+                "学習は可能ですが誤検出を抑えにくくなります。"
+            )
+        summary["warnings"] = warnings
+        return summary
+
+    def list_missing_feature_video_ids(self) -> list[int]:
+        return self.feature_repository.list_missing_feature_video_ids()
 
     def run_training_feature_job(self, job_id: int) -> None:
         job_service = JobService(self.db)
@@ -92,7 +141,8 @@ class FeatureService:
             return
 
         try:
-            job_service.start(job_id, "loading_video")
+            if not job_service.start(job_id, "loading_video"):
+                return
             video = self._require_extractable_video(int(params["video_id"]))
             interval = float(params["frame_interval_sec"])
             batch_size = int(params["batch_size"])
@@ -324,19 +374,43 @@ class FeatureService:
                     )
         return np.concatenate(outputs, axis=0), current_batch_size
 
+    def _active_job_for_cache_key(self, cache_key: str) -> int | None:
+        for job in self.job_service.repository.list_active_by_type(
+            "training_feature_extraction"
+        ):
+            try:
+                params = json.loads(job.params_json or "{}")
+            except json.JSONDecodeError:
+                continue
+            if params.get("cache_key") == cache_key:
+                return job.id
+        return None
+
     def _is_cache_valid(self, feature: Feature) -> bool:
         try:
             manifest_path = self.storage.resolve_storage_path(feature.path)
             if not manifest_path.exists():
                 return False
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("cache_key") != feature.cache_key:
+                return False
             chunks = manifest.get("chunks", [])
             if not chunks:
                 return False
-            return all(
-                self.storage.resolve_storage_path(str(chunk["path"])).exists()
-                for chunk in chunks
-            )
+            total_rows = 0
+            for chunk in chunks:
+                chunk_path = self.storage.resolve_storage_path(str(chunk["path"]))
+                if not chunk_path.exists():
+                    return False
+                # Existence alone let truncated/corrupt chunks count as a
+                # cache hit; verify the .npy header and shape instead.
+                vectors = np.load(chunk_path, mmap_mode="r")
+                if list(vectors.shape) != list(chunk.get("shape") or []):
+                    return False
+                if str(vectors.dtype) != str(chunk.get("dtype")):
+                    return False
+                total_rows += int(vectors.shape[0])
+            return total_rows == int(manifest.get("frame_count") or -1)
         except Exception:
             return False
 

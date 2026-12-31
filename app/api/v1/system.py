@@ -23,7 +23,9 @@ def video_tools(
     request: Request,
     settings: Settings = Depends(get_settings),
 ) -> VideoToolsResponse:
-    statuses = VideoToolsService(settings).require_available()
+    # Status endpoint: report missing tools as available=false
+    # instead of failing the whole system-status view.
+    statuses = VideoToolsService(settings).all_statuses()
     return VideoToolsResponse(
         data=[VideoToolData(**status.__dict__) for status in statuses],
         request_id=getattr(request.state, "request_id", None),

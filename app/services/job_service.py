@@ -9,6 +9,7 @@ from app.db.unit_of_work import UnitOfWork
 from app.models.detection import DetectionResult
 from app.models.export import Export
 from app.models.job import Job, JobLog
+from app.models.model import AiModel
 from app.repositories.job_repository import JobRepository
 
 ACTIVE_STATUSES = ("queued", "running", "cancel_requested", "retrying")
@@ -234,6 +235,11 @@ class JobService:
                     DetectionResult.status.in_(("queued", "running")),
                 )
                 .values(status="failed")
+            )
+            self.db.execute(
+                update(AiModel)
+                .where(AiModel.training_job_id.in_(job_ids))
+                .values(training_job_id=None)
             )
             self.db.execute(
                 update(Export)

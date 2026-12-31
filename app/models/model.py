@@ -17,6 +17,15 @@ class AiModel(Base, TimestampMixin):
         nullable=True,
         index=True,
     )
+    # Atomic claim for the one active training job of this model.
+    # Claimed with a conditional UPDATE at job creation so two
+    # concurrent requests cannot both start training.
+    training_job_id: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        unique=True,
+        index=True,
+    )
     deleted_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

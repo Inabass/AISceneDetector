@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, is_cuda_oom
@@ -133,6 +134,9 @@ class ModelService:
                         "parent_version_id": parent_version_id,
                     },
                 )
+        # Claim the model atomically in the same transaction as the job
+        # row. The earlier check-then-create let two concurrent requests
+        # both pass the active-job check and start training.
         job = self.job_service.create_job(
             "model_training",
             {
@@ -142,9 +146,40 @@ class ModelService:
                 "feature_ids": normalized_feature_ids,
                 "include_feedback": include_feedback,
                 "feedback_ids": normalized_feedback_ids,
+                # If the active version changes during training (e.g. a
+                # rollback), completion must not overwrite that choice.
+                "base_active_version_id": model.active_version_id,
             },
+            commit=False,
         )
+        claimed = self.db.execute(
+            update(AiModel)
+            .where(
+                AiModel.id == model.id,
+                AiModel.training_job_id.is_(None),
+            )
+            .values(training_job_id=job.id)
+        )
+        if not claimed.rowcount:
+            self.db.rollback()
+            self.db.expire_all()
+            active_job_id = self.get_model(model_id).training_job_id
+            raise ConflictError(
+                message="A model training job is already active for this model.",
+                detail={"model_id": model_id, "job_id": active_job_id},
+                suggested_action="Wait for the active job to finish or cancel it.",
+            )
+        self.db.commit()
         return job.id
+
+    def _release_training_claim(self, job_id: int) -> None:
+        self.db.execute(
+            update(AiModel)
+            .where(AiModel.training_job_id == job_id)
+            .values(training_job_id=None)
+        )
+        self.db.commit()
+        self.db.expire_all()
 
     def rollback(self, model_id: int, version_id: int) -> AiModel:
         model = self.get_model(model_id)
@@ -178,6 +213,7 @@ class ModelService:
         temp_dir: Path | None = None
         try:
             if not job_service.start(job_id, "collecting_features"):
+                self._release_training_claim(job_id)
                 return
             model = self.get_model(int(params["model_id"]))
             parent_version_id = params.get("parent_version_id")
@@ -210,6 +246,7 @@ class ModelService:
 
             if job_service.is_cancel_requested(job_id):
                 job_service.cancel(job_id, {"stage": "computing_centroids"})
+                self._release_training_claim(job_id)
                 return
 
             job_service.update_progress(job_id, 55, "estimating_threshold")
@@ -249,6 +286,7 @@ class ModelService:
             if job_service.is_cancel_requested(job_id):
                 shutil.rmtree(temp_dir, ignore_errors=True)
                 job_service.cancel(job_id, {"stage": "saving_artifacts"})
+                self._release_training_claim(job_id)
                 return
 
             if final_dir.exists():
@@ -259,6 +297,11 @@ class ModelService:
                 )
             final_dir.parent.mkdir(parents=True, exist_ok=True)
             temp_dir.replace(final_dir)
+            if job_service.is_cancel_requested(job_id):
+                shutil.rmtree(final_dir, ignore_errors=True)
+                job_service.cancel(job_id, {"stage": "saving_artifacts"})
+                self._release_training_claim(job_id)
+                return
             artifact_rel = self.storage.relative_path(final_dir / artifact_path.name)
             feature_set_rel = self.storage.relative_path(final_dir / feature_set_path.name)
 
@@ -283,11 +326,46 @@ class ModelService:
                 ),
                 created_by_job_id=job_id,
             )
+            base_active_version_id = params.get("base_active_version_id")
             with UnitOfWork(self.db):
                 self.model_repository.add_version(version)
                 self.db.flush()
-                model.active_version_id = version.id
+                active_condition = (
+                    AiModel.active_version_id.is_(None)
+                    if base_active_version_id is None
+                    else AiModel.active_version_id == base_active_version_id
+                )
+                activated = self.db.execute(
+                    update(AiModel)
+                    .where(AiModel.id == model.id, active_condition)
+                    .values(
+                        active_version_id=version.id,
+                        training_job_id=None,
+                    )
+                )
+                active_version_changed = bool(activated.rowcount)
+                if not active_version_changed:
+                    # A rollback (or another activation) happened during
+                    # training; keep that choice and only release the
+                    # training claim.
+                    self.db.execute(
+                        update(AiModel)
+                        .where(AiModel.training_job_id == job_id)
+                        .values(training_job_id=None)
+                    )
+            self.db.expire_all()
             self.db.refresh(version)
+            if not active_version_changed:
+                job_service.log(
+                    job_id,
+                    "warning",
+                    "model_training",
+                    (
+                        "Active version changed during training; "
+                        "the new version was not activated."
+                    ),
+                    {"model_id": model.id, "model_version_id": version.id},
+                )
             job_service.succeed(
                 job_id,
                 {
@@ -298,6 +376,7 @@ class ModelService:
                     "positive_feature_count": len(positive_items),
                     "negative_feature_count": len(negative_items),
                     "include_feedback": include_feedback,
+                    "active_version_changed": active_version_changed,
                 },
             )
         except Exception as exc:
@@ -307,6 +386,7 @@ class ModelService:
             message = getattr(exc, "message", str(exc))
             job_service.fail(job_id, code, message)
             job_service.log(job_id, "error", "model_training", message)
+            self._release_training_claim(job_id)
 
     def _ensure_no_active_training_job(self, model_id: int) -> None:
         for job in self.job_service.repository.list_active_by_type("model_training"):

@@ -21,6 +21,14 @@ class Feature(Base, TimestampMixin):
     extractor_json: Mapped[str] = mapped_column(Text, nullable=False)
     cache_key: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    # Null on features created before segment support: those represent
+    # the whole video under the video's own label.
+    label_type: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, index=True
+    )
+    segment_signature: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
     frame_count: Mapped[int] = mapped_column(Integer, nullable=False)
     created_by_job_id: Mapped[int | None] = mapped_column(
         ForeignKey("jobs.id"),

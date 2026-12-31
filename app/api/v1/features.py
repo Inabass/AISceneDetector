@@ -183,6 +183,8 @@ def to_feature_data(feature: Feature) -> FeatureData:
         extractor=json.loads(feature.extractor_json),
         cache_key=feature.cache_key,
         status=feature.status,
+        label_type=feature.label_type,
+        segment_signature=feature.segment_signature,
         frame_count=feature.frame_count,
         created_by_job_id=feature.created_by_job_id,
         created_at=feature.created_at.isoformat(),

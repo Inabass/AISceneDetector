@@ -330,6 +330,32 @@
         border-radius: 6px;
         background: #111;
       }
+      .segment-panel {
+        margin-top: 14px;
+        padding-top: 14px;
+        border-top: 1px solid var(--panel-border);
+      }
+      .segment-panel video {
+        max-height: 360px;
+        margin-top: 10px;
+      }
+      .segment-timeline {
+        position: relative;
+        height: 18px;
+        margin-top: 10px;
+        border: 1px solid var(--panel-border);
+        border-radius: 999px;
+        background: #f5f2ee;
+        overflow: hidden;
+      }
+      .segment-range {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        min-width: 3px;
+      }
+      .segment-range.positive { background: #22c55e; }
+      .segment-range.negative { background: #ef4444; }
       .timeline-panel {
         margin-top: 12px;
         border: 1px solid var(--panel-border);
@@ -410,6 +436,38 @@
         <div class="progress" id="trainingUploadProgress" aria-live="polite">
           <div class="progress-track"><div class="progress-bar" id="trainingUploadProgressBar"></div></div>
           <div class="progress-text" id="trainingUploadProgressText">アップロード待機中</div>
+        </div>
+        <div class="segment-panel">
+          <h3>学習区間</h3>
+          <p class="hint">区間がなければ動画全体を学習に使います。区間を登録すると、指定したpositive / negative区間だけを使い、未指定部分は無視します。区間同士は重ねられません。</p>
+          <video id="trainingPreview" controls preload="metadata"></video>
+          <div class="segment-timeline" id="trainingSegmentTimeline" aria-label="学習区間タイムライン"></div>
+          <div class="meta" id="trainingPreviewTime">現在位置: -</div>
+          <div class="grid">
+            <label>区間ラベル
+              <select id="segmentLabel">
+                <option value="positive">positive</option>
+                <option value="negative">negative</option>
+              </select>
+            </label>
+            <label>開始（秒）
+              <input id="segmentStart" type="number" min="0" step="0.1" placeholder="0.0">
+            </label>
+            <label>終了（秒）
+              <input id="segmentEnd" type="number" min="0" step="0.1" placeholder="10.0">
+            </label>
+            <label>メモ
+              <input id="segmentMemo" type="text" maxlength="500" placeholder="任意">
+            </label>
+          </div>
+          <div class="actions">
+            <button class="secondary" id="segmentStartFromPreview" type="button">現在位置を開始に</button>
+            <button class="secondary" id="segmentEndFromPreview" type="button">現在位置を終了に</button>
+            <button id="saveTrainingSegment" type="button">区間を追加</button>
+            <button class="secondary" id="cancelTrainingSegmentEdit" type="button" hidden>編集をやめる</button>
+          </div>
+          <div class="result" id="trainingSegmentResult">学習動画を選択すると区間を指定できます。</div>
+          <div class="list" id="trainingSegmentsList"></div>
         </div>
         <div class="result" id="trainingResult">未実行</div>
         <div class="list" id="trainingVideosList"></div>
@@ -607,6 +665,9 @@
         selectedModel: null,
         trainingVideos: [],
         trainingFeatures: [],
+        selectedTrainingVideo: null,
+        trainingSegments: [],
+        editingSegmentId: null,
       };
 
       const $ = (id) => document.getElementById(id);
@@ -860,12 +921,148 @@
       }
 
       function updateSelectedTrainingVideo(video) {
-        state.trainingVideoId = video ? video.id : state.trainingVideoId;
+        if (video) {
+          state.trainingVideoId = video.id;
+          state.selectedTrainingVideo = video;
+          const preview = $("trainingPreview");
+          const previewUrl = video.preview_url || `/api/v1/training/videos/${video.id}/preview`;
+          if (preview.dataset.videoId !== String(video.id)) {
+            preview.pause();
+            preview.src = previewUrl;
+            preview.dataset.videoId = String(video.id);
+            preview.load();
+          }
+          resetTrainingSegmentForm();
+          loadTrainingSegments().catch((error) => {
+            print("trainingSegmentResult", error.message);
+          });
+        }
         $("selectedTrainingResult").textContent = state.trainingVideoId
           ? `選択中の学習動画ID: ${state.trainingVideoId}${video ? ` / ${video.label_type} / ${video.original_filename}` : ""}`
           : "選択中の学習動画ID: なし";
+        updateTrainingPreviewTime();
         renderSelectionBar();
       }
+
+      function formatSegmentTime(seconds) {
+        const value = Math.max(0, Number(seconds || 0));
+        const minutes = Math.floor(value / 60);
+        const rest = value - minutes * 60;
+        return `${minutes}:${rest.toFixed(1).padStart(4, "0")}`;
+      }
+
+      function resetTrainingSegmentForm() {
+        state.editingSegmentId = null;
+        $("segmentLabel").value = "positive";
+        $("segmentStart").value = "";
+        $("segmentEnd").value = "";
+        $("segmentMemo").value = "";
+        $("saveTrainingSegment").textContent = "区間を追加";
+        $("cancelTrainingSegmentEdit").hidden = true;
+      }
+
+      function renderTrainingSegments() {
+        const video = state.selectedTrainingVideo;
+        const duration = Number(
+          $("trainingPreview").duration || video?.duration || 0,
+        );
+        $("trainingSegmentTimeline").innerHTML = duration > 0
+          ? state.trainingSegments.map((segment) => {
+              const left = clamp(segment.start_sec / duration * 100, 0, 100);
+              const width = clamp(
+                (segment.end_sec - segment.start_sec) / duration * 100,
+                0,
+                100 - left,
+              );
+              return `<span class="segment-range ${escapeHtml(segment.label_type)}" style="left:${left}%;width:${width}%" title="${escapeHtml(segment.label_type)} ${formatSegmentTime(segment.start_sec)} - ${formatSegmentTime(segment.end_sec)}"></span>`;
+            }).join("")
+          : "";
+        $("trainingSegmentsList").innerHTML = state.trainingSegments.map((segment) => `
+          <div class="item">
+            <div class="item-header">
+              <h3>${formatSegmentTime(segment.start_sec)} - ${formatSegmentTime(segment.end_sec)}</h3>
+              ${badge(segment.label_type)}
+            </div>
+            <div class="meta">
+              ${segment.start_sec.toFixed(3)}s - ${segment.end_sec.toFixed(3)}s
+              ${segment.memo ? `<br>${escapeHtml(segment.memo)}` : ""}
+            </div>
+            <div class="actions">
+              <button class="secondary" data-segment-seek="${segment.id}" type="button">再生位置へ</button>
+              <button class="secondary" data-segment-edit="${segment.id}" type="button">編集</button>
+              <button class="secondary" data-segment-delete="${segment.id}" type="button">削除</button>
+            </div>
+          </div>
+        `).join("") || empty(
+          video
+            ? "区間は未登録です。この動画は全体が学習対象になります。"
+            : "学習動画を選択すると区間を指定できます。",
+        );
+        $("trainingSegmentsList").querySelectorAll("[data-segment-seek]").forEach((button) => {
+          button.addEventListener("click", () => {
+            const segment = state.trainingSegments.find(
+              (item) => item.id === Number(button.dataset.segmentSeek),
+            );
+            if (!segment) return;
+            $("trainingPreview").currentTime = segment.start_sec;
+            $("trainingPreview").play().catch(() => {});
+          });
+        });
+        $("trainingSegmentsList").querySelectorAll("[data-segment-edit]").forEach((button) => {
+          button.addEventListener("click", () => {
+            const segment = state.trainingSegments.find(
+              (item) => item.id === Number(button.dataset.segmentEdit),
+            );
+            if (!segment) return;
+            state.editingSegmentId = segment.id;
+            $("segmentLabel").value = segment.label_type;
+            $("segmentStart").value = segment.start_sec;
+            $("segmentEnd").value = segment.end_sec;
+            $("segmentMemo").value = segment.memo || "";
+            $("saveTrainingSegment").textContent = "区間を更新";
+            $("cancelTrainingSegmentEdit").hidden = false;
+          });
+        });
+        $("trainingSegmentsList").querySelectorAll("[data-segment-delete]").forEach((button) => {
+          button.addEventListener("click", async () => {
+            const segmentId = Number(button.dataset.segmentDelete);
+            if (!confirm("この学習区間を削除しますか？")) return;
+            try {
+              await api(
+                `/api/v1/training/videos/${state.trainingVideoId}/segments/${segmentId}`,
+                { method: "DELETE" },
+              );
+              resetTrainingSegmentForm();
+              await loadTrainingSegments();
+              await loadTrainingVideos();
+              print("trainingSegmentResult", "区間を削除しました。特徴量の再生成が必要です。");
+            } catch (error) {
+              print("trainingSegmentResult", error.message);
+            }
+          });
+        });
+      }
+
+      async function loadTrainingSegments() {
+        if (!state.trainingVideoId) {
+          state.trainingSegments = [];
+          renderTrainingSegments();
+          return;
+        }
+        state.trainingSegments = await api(
+          `/api/v1/training/videos/${state.trainingVideoId}/segments`,
+        );
+        renderTrainingSegments();
+      }
+
+      function updateTrainingPreviewTime() {
+        const preview = $("trainingPreview");
+        const duration = Number(preview.duration || state.selectedTrainingVideo?.duration || 0);
+        $("trainingPreviewTime").textContent = state.selectedTrainingVideo
+          ? `現在位置: ${formatSegmentTime(preview.currentTime || 0)} / ${duration ? formatSegmentTime(duration) : "-"}`
+          : "現在位置: -";
+      }
+
 
       function activateTab(tabName, updateHash = true) {
         const target = document.querySelector(`[data-tab-panel="${tabName}"]`)
@@ -1328,10 +1525,14 @@
         state.trainingVideos = videos;
         state.trainingFeatures = features;
         renderTrainingReadiness(readiness);
-        const latestFeatureByVideo = new Map();
+        const videoById = new Map(videos.map((video) => [video.id, video]));
+        const latestFeaturesByVideo = new Map();
         for (const feature of features) {
-          if (!latestFeatureByVideo.has(feature.source_video_id)) {
-            latestFeatureByVideo.set(feature.source_video_id, feature);
+          const video = videoById.get(feature.source_video_id);
+          const label = feature.label_type || video?.label_type || "-";
+          const key = `${feature.source_video_id}:${label}`;
+          if (!latestFeaturesByVideo.has(key)) {
+            latestFeaturesByVideo.set(key, feature);
           }
         }
         $("trainingVideosList").innerHTML = videos.map((video) => `
@@ -1341,15 +1542,19 @@
               <span>${badge(video.validation_status)} ${badge(video.processing_status)}</span>
             </div>
             ${(() => {
-              const feature = latestFeatureByVideo.get(video.id);
-              return feature ? `
+              const videoFeatures = ["positive", "negative"]
+                .map((label) => latestFeaturesByVideo.get(`${video.id}:${label}`))
+                .filter(Boolean);
+              return videoFeatures.length ? videoFeatures.map((feature) => `
                 <div class="meta">
+                  ${badge(feature.label_type || video.label_type)}
                   feature_id=${feature.id} / ${badge(feature.status)} /
                   frames=${feature.frame_count} / interval=${feature.frame_interval_sec}<br>
                   ${escapeHtml(feature.path)}
                 </div>
-              ` : `<div class="meta">feature=未生成</div>`;
+              `).join("") : `<div class="meta">feature=未生成</div>`;
             })()}
+            <div class="meta">学習区間: ${video.segment_count ? `${video.segment_count}件（指定区間のみ）` : "未登録（動画全体）"}</div>
             <div class="meta">
               ${escapeHtml(video.original_filename)}<br>
               status=${escapeHtml(video.validation_status)} / processing=${escapeHtml(video.processing_status)} /
@@ -1359,7 +1564,7 @@
               ${video.validation_error ? `<br>error=${escapeHtml(video.validation_error)}` : ""}
             </div>
             <div class="actions">
-              <button class="secondary" data-training-video="${video.id}" ${video.validation_status === "valid" && video.processing_status === "READY" ? "" : "disabled"}>特徴量生成に使う</button>
+              <button class="secondary" data-training-video="${video.id}" ${video.validation_status === "valid" && video.processing_status === "READY" ? "" : "disabled"}>選択して区間指定・特徴量生成</button>
             </div>
           </div>
         `).join("") || empty("学習動画はまだありません。");
@@ -1389,6 +1594,65 @@
         print("trainingReadinessResult", summary);
         return summary;
       }
+
+      renderTrainingSegments();
+      updateTrainingPreviewTime();
+      $("trainingPreview").addEventListener("timeupdate", updateTrainingPreviewTime);
+      $("trainingPreview").addEventListener("loadedmetadata", () => {
+        updateTrainingPreviewTime();
+        renderTrainingSegments();
+      });
+      $("trainingPreview").addEventListener("seeked", updateTrainingPreviewTime);
+      $("segmentStartFromPreview").addEventListener("click", () => {
+        $("segmentStart").value = Number($("trainingPreview").currentTime || 0).toFixed(3);
+      });
+      $("segmentEndFromPreview").addEventListener("click", () => {
+        $("segmentEnd").value = Number($("trainingPreview").currentTime || 0).toFixed(3);
+      });
+      $("cancelTrainingSegmentEdit").addEventListener("click", resetTrainingSegmentForm);
+      $("saveTrainingSegment").addEventListener("click", async () => {
+        try {
+          if (!state.trainingVideoId) {
+            throw new Error("先に学習動画を選択してください。");
+          }
+          const startSec = Number($("segmentStart").value);
+          const endSec = Number($("segmentEnd").value);
+          if (
+            $("segmentStart").value === ""
+            || $("segmentEnd").value === ""
+            || !Number.isFinite(startSec)
+            || !Number.isFinite(endSec)
+          ) {
+            throw new Error("開始と終了を秒数で入力してください。");
+          }
+          const payload = {
+            label_type: $("segmentLabel").value,
+            start_sec: startSec,
+            end_sec: endSec,
+            memo: $("segmentMemo").value || null,
+          };
+          const editing = state.editingSegmentId;
+          await api(
+            editing
+              ? `/api/v1/training/videos/${state.trainingVideoId}/segments/${editing}`
+              : `/api/v1/training/videos/${state.trainingVideoId}/segments`,
+            {
+              method: editing ? "PUT" : "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            },
+          );
+          resetTrainingSegmentForm();
+          await loadTrainingSegments();
+          await loadTrainingVideos();
+          print(
+            "trainingSegmentResult",
+            "区間を保存しました。反映には特徴量の再生成が必要です。",
+          );
+        } catch (error) {
+          print("trainingSegmentResult", error.message);
+        }
+      });
 
       $("extractFeatures").addEventListener("click", async () => {
         try {

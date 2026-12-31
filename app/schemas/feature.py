@@ -15,6 +15,8 @@ class FeatureData(BaseModel):
     extractor: dict[str, object]
     cache_key: str
     status: str
+    label_type: str | None = None
+    segment_signature: str | None = None
     frame_count: int
     created_by_job_id: int | None
     created_at: str

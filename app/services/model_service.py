@@ -25,10 +25,17 @@ from app.repositories.detection_repository import DetectionRepository
 from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.feature_repository import FeatureRepository
 from app.repositories.model_repository import ModelRepository
+from app.repositories.training_segment_repository import (
+    TrainingSegmentRepository,
+)
 from app.services.gpu_service import GpuService
 from app.services.job_service import JobService
 from app.services.settings_service import SettingsService
 from app.services.storage_service import StorageService
+from app.services.training_plan import (
+    build_training_label_plans,
+    feature_matches_plan,
+)
 
 
 @dataclass(frozen=True)
@@ -52,6 +59,7 @@ class ModelService:
         self.storage = StorageService(settings)
         self.model_repository = ModelRepository(db)
         self.feature_repository = FeatureRepository(db)
+        self.segment_repository = TrainingSegmentRepository(db)
         self.feedback_repository = FeedbackRepository(db)
         self.detection_repository = DetectionRepository(db)
         self.job_service = JobService(db)
@@ -341,23 +349,39 @@ class ModelService:
         job_service: JobService | None = None,
     ) -> list[TrainingFeatureItem]:
         feature_rows = self.feature_repository.list_succeeded_training_features(feature_ids)
-        valid_features = [
-            self._training_feature_item(feature, video)
-            for feature, video in feature_rows
-            if self._feature_manifest_exists(feature)
-        ]
+        segments_by_video: dict[int, list] = {}
+        for segment in self.segment_repository.list_for_videos(
+            sorted({video.id for _feature, video in feature_rows})
+        ):
+            segments_by_video.setdefault(segment.training_video_id, []).append(
+                segment
+            )
+        valid_features = []
+        for feature, video in feature_rows:
+            if not self._feature_manifest_exists(feature):
+                continue
+            plans = build_training_label_plans(
+                video, segments_by_video.get(video.id, [])
+            )
+            # Features extracted for an older segment layout are stale:
+            # training on them would silently use the wrong scenes.
+            if not any(
+                feature_matches_plan(feature, video, plan) for plan in plans
+            ):
+                continue
+            valid_features.append(self._training_feature_item(feature, video))
         if feature_ids is None:
-            # Default training uses the latest feature set per video.
-            # Mixing every historical extraction double-weights videos
-            # that were re-extracted and fails outright when extractor
-            # settings changed between extractions. The UI readiness
-            # counts already assume latest-per-video.
-            seen_video_ids: set[int | None] = set()
+            # Default training uses the latest feature set per video and
+            # label. Mixing every historical extraction double-weights
+            # videos that were re-extracted and fails outright when
+            # extractor settings changed between extractions.
+            seen: set[tuple[int | None, str]] = set()
             latest_features = []
             for item in valid_features:
-                if item.source_video_id in seen_video_ids:
+                key = (item.source_video_id, item.label_type)
+                if key in seen:
                     continue
-                seen_video_ids.add(item.source_video_id)
+                seen.add(key)
                 latest_features.append(item)
             valid_features = latest_features
         if feature_ids is not None:
@@ -396,7 +420,7 @@ class ModelService:
     ) -> TrainingFeatureItem:
         return TrainingFeatureItem(
             source_kind="training_video",
-            label_type=video.label_type,
+            label_type=feature.label_type or video.label_type,
             path=feature.path,
             frame_count=feature.frame_count,
             cache_key=feature.cache_key,

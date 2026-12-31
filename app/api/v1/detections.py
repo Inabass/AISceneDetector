@@ -33,6 +33,8 @@ async def create_detection(
     frame_interval_sec: float | None = Form(default=None, gt=0),
     batch_size: int | None = Form(default=None, ge=1, le=4096),
     threshold: float | None = Form(default=None, ge=0.0, le=1.0),
+    two_stage: bool = Form(default=False),
+    coarse_interval_sec: float | None = Form(default=None, gt=0),
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -45,6 +47,8 @@ async def create_detection(
         frame_interval_sec=frame_interval_sec,
         batch_size=batch_size,
         threshold=threshold,
+        two_stage=two_stage,
+        coarse_interval_sec=coarse_interval_sec,
     )
     job = JobRepository(db).get(job_id)
     if job and job.status == "queued":

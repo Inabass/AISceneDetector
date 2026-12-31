@@ -190,6 +190,10 @@ def _create_retry_job_inner(
                     "frame_interval_sec": float(params["frame_interval_sec"]),
                     "batch_size": int(params["batch_size"]),
                     "threshold": params.get("threshold"),
+                    "two_stage": bool(params.get("two_stage")),
+                    "coarse_interval_sec": params.get(
+                        "coarse_interval_sec"
+                    ),
                 },
                 commit=False,
             )

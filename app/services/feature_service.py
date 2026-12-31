@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 from sqlalchemy.orm import Session
 
-from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, is_cuda_oom
+from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, get_cached_extractor, is_cuda_oom
 from app.core.config import Settings
 from app.core.errors import NotFoundError, ValidationAppError
 from app.core.video.frame_sampler import FrameSampler
@@ -22,6 +22,8 @@ from app.repositories.training_segment_repository import (
 from app.repositories.training_video_repository import TrainingVideoRepository
 from app.services.gpu_service import GpuService
 from app.services.job_service import JobService
+from app.services.performance import CancelChecker, ProgressReporter, TimingCollector
+from app.services.pipeline import prefetch_batches
 from app.services.settings_service import SettingsService
 from app.services.storage_service import StorageService
 from app.services.training_plan import (
@@ -299,6 +301,8 @@ class FeatureService:
                     "plan": plan,
                     "cache_key": str(item["cache_key"]),
                     "frame_batch": [],
+                    "vector_buffer": [],
+                    "buffered_vectors": 0,
                     "frame_indices": [],
                     "timestamps": [],
                     "chunk_files": [],
@@ -310,38 +314,71 @@ class FeatureService:
                 return
 
             video_path = self.storage.resolve_storage_path(video.path)
-            extractor = OpenCLIPFeatureExtractor(self.settings)
-            sampler = FrameSampler()
+            extractor = get_cached_extractor(self.settings)
+            sampler = FrameSampler(self.settings)
             current_batch_size = max(1, batch_size)
+            timings = TimingCollector()
+            cancel_checker = CancelChecker(
+                job_service,
+                job_id,
+                self.settings.job_cancel_poll_interval_sec,
+            )
+            progress = ProgressReporter(
+                job_service,
+                job_id,
+                self.settings.job_progress_min_interval_sec,
+            )
 
-            def flush(label_type: str) -> None:
+            def write_chunk(label_type: str) -> None:
+                state = pending[label_type]
+                if not state["vector_buffer"]:
+                    return
+                vectors = (
+                    state["vector_buffer"][0]
+                    if len(state["vector_buffer"]) == 1
+                    else np.concatenate(state["vector_buffer"], axis=0)
+                )
+                with timings.measure("cache_write_sec"):
+                    state["chunk_files"].append(
+                        self._write_feature_chunk(
+                            video,
+                            state["cache_key"],
+                            len(state["chunk_files"]),
+                            vectors,
+                        )
+                    )
+                state["vector_buffer"] = []
+                state["buffered_vectors"] = 0
+                job_service.update_checkpoint(job_id, checkpoint())
+
+            def flush(label_type: str, *, final: bool = False) -> None:
                 nonlocal current_batch_size
                 state = pending[label_type]
-                if not state["frame_batch"]:
-                    return
-                vectors, current_batch_size = (
-                    self._encode_with_batch_reduction(
-                        extractor,
-                        state["frame_batch"],
-                        current_batch_size,
-                        job_id,
-                        job_service,
+                if state["frame_batch"]:
+                    vectors, current_batch_size = (
+                        self._encode_with_batch_reduction(
+                            extractor,
+                            state["frame_batch"],
+                            current_batch_size,
+                            job_id,
+                            job_service,
+                            timings,
+                        )
                     )
-                )
-                state["dtype"] = str(vectors.dtype)
-                state["feature_dim"] = (
-                    int(vectors.shape[1]) if len(vectors.shape) > 1 else 0
-                )
-                state["chunk_files"].append(
-                    self._write_feature_chunk(
-                        video,
-                        state["cache_key"],
-                        len(state["chunk_files"]),
-                        vectors,
+                    state["dtype"] = str(vectors.dtype)
+                    state["feature_dim"] = (
+                        int(vectors.shape[1])
+                        if len(vectors.shape) > 1
+                        else 0
                     )
-                )
-                state["processed"] += len(state["frame_batch"])
-                state["frame_batch"] = []
+                    state["vector_buffer"].append(vectors)
+                    state["buffered_vectors"] += len(vectors)
+                    state["processed"] += len(state["frame_batch"])
+                    state["frame_batch"] = []
+                if final or state["buffered_vectors"] >= max(
+                    1, self.settings.feature_chunk_frames
+                ):
+                    write_chunk(label_type)
 
             def checkpoint() -> dict[str, object]:
                 return {
@@ -371,22 +408,25 @@ class FeatureService:
                     for sample in sampler.sample(video_path, interval)
                 )
 
-            job_service.update_progress(job_id, 5, "sampling_frames")
-            for label_type, sample in samples:
-                if job_service.is_cancel_requested(job_id):
-                    job_service.cancel(job_id, checkpoint())
+            progress.update(5, "sampling_frames", force=True)
+            for batch in prefetch_batches(samples, current_batch_size):
+                if cancel_checker.is_cancel_requested():
+                    job_service.cancel(
+                        job_id,
+                        {**checkpoint(), "timings": timings.summary()},
+                    )
                     return
-                state = pending[label_type]
-                state["frame_batch"].append(sample.rgb_frame)
-                state["frame_indices"].append(sample.frame_index)
-                state["timestamps"].append(sample.timestamp_sec)
-                if len(state["frame_batch"]) >= current_batch_size:
-                    flush(label_type)
-                    job_service.update_progress(job_id, 50, "extracting_features")
-                    job_service.update_checkpoint(job_id, checkpoint())
+                for label_type, sample in batch:
+                    state = pending[label_type]
+                    state["frame_batch"].append(sample.rgb_frame)
+                    state["frame_indices"].append(sample.frame_index)
+                    state["timestamps"].append(sample.timestamp_sec)
+                    if len(state["frame_batch"]) >= current_batch_size:
+                        flush(label_type)
+                progress.update(50, "extracting_features")
 
             for label_type in list(pending):
-                flush(label_type)
+                flush(label_type, final=True)
 
             empty_labels = [
                 label
@@ -474,6 +514,7 @@ class FeatureService:
                         state["processed"] for state in pending.values()
                     ),
                     "labels": sorted(pending),
+                    "timings": timings.summary(),
                 },
             )
         except Exception as exc:
@@ -566,6 +607,7 @@ class FeatureService:
         current_batch_size: int,
         job_id: int,
         job_service: JobService,
+        timings: TimingCollector | None = None,
     ) -> tuple[np.ndarray, int]:
         outputs: list[np.ndarray] = []
         index = 0
@@ -574,7 +616,11 @@ class FeatureService:
             while True:
                 try:
                     subset = frame_batch[index : index + size]
-                    outputs.append(extractor.encode_frames(subset).vectors)
+                    encoded = extractor.encode_frames(subset)
+                    if timings is not None:
+                        for name, seconds in encoded.timings.items():
+                            timings.add(name, seconds)
+                    outputs.append(encoded.vectors)
                     index += size
                     break
                 except Exception as exc:

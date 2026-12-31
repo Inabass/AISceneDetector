@@ -15,6 +15,7 @@ from app.models.export import Export
 from app.repositories.detection_repository import DetectionRepository
 from app.repositories.export_repository import ExportRepository
 from app.services.job_service import JobService
+from app.services.performance import TimingCollector
 from app.services.storage_service import StorageService
 from app.services.video_tools_service import VideoToolsService
 
@@ -122,6 +123,8 @@ class ExportService:
                 )
             completed = 0
             failed = 0
+            timings = TimingCollector()
+            encoder_used: str | None = None
             for index, export in enumerate(exports, start=1):
                 if job_service.is_cancel_requested(job_id):
                     with UnitOfWork(self.db):
@@ -148,66 +151,127 @@ class ExportService:
                         detection, segment, export.mode, export.id
                     )
                     output_path.parent.mkdir(parents=True, exist_ok=True)
-                    command = self._ffmpeg_command(
+                    candidate_thumbnail = self._thumbnail_path(
+                        detection, segment, export.id
+                    )
+                    candidate_preview = self._preview_path(
+                        detection, segment, export.id
+                    )
+                    candidate_thumbnail.parent.mkdir(
+                        parents=True, exist_ok=True
+                    )
+                    candidate_preview.parent.mkdir(
+                        parents=True, exist_ok=True
+                    )
+                    encoder = self._select_video_encoder()
+                    encoder_used = encoder
+                    command = self._combined_export_command(
                         source_path=source_path,
                         output_path=output_path,
-                        start_sec=segment.padded_start_sec,
-                        end_sec=segment.padded_end_sec,
+                        thumbnail_path=candidate_thumbnail,
+                        preview_path=candidate_preview,
+                        segment=segment,
                         mode=export.mode,
+                        encoder=encoder,
                     )
                     with UnitOfWork(self.db):
                         export.status = "running"
-                        export.ffmpeg_args_json = json.dumps(command, ensure_ascii=True)
-                    self._run_ffmpeg(command, job_id, job_service)
+                        export.ffmpeg_args_json = json.dumps(
+                            command, ensure_ascii=True
+                        )
                     asset_error_message = None
                     thumbnail_path = None
                     preview_path = None
                     try:
-                        candidate_thumbnail = self._thumbnail_path(
-                            detection, segment, export.id
-                        )
-                        candidate_preview = self._preview_path(
-                            detection, segment, export.id
-                        )
-                        candidate_thumbnail.parent.mkdir(
-                            parents=True, exist_ok=True
-                        )
-                        candidate_preview.parent.mkdir(parents=True, exist_ok=True)
-                        self._run_ffmpeg(
-                            self._thumbnail_command(
-                                source_path=source_path,
-                                output_path=candidate_thumbnail,
-                                timestamp_sec=segment.representative_timestamp_sec,
-                            ),
-                            job_id,
-                            job_service,
-                        )
-                        # Only link assets this run actually produced; a
-                        # leftover file from an earlier export must not be
-                        # presented as this export's thumbnail/preview.
-                        thumbnail_path = candidate_thumbnail
-                        self._run_ffmpeg(
-                            self._preview_command(
-                                source_path=source_path,
-                                output_path=candidate_preview,
-                                start_sec=segment.padded_start_sec,
-                                end_sec=segment.padded_end_sec,
-                            ),
-                            job_id,
-                            job_service,
-                        )
-                        preview_path = candidate_preview
+                        with timings.measure("ffmpeg_sec"):
+                            self._run_ffmpeg(command, job_id, job_service)
+                        if candidate_thumbnail.exists():
+                            thumbnail_path = candidate_thumbnail
+                        if candidate_preview.exists():
+                            preview_path = candidate_preview
+                        if thumbnail_path is None or preview_path is None:
+                            asset_error_message = (
+                                "Combined export did not produce all assets."
+                            )
                     except ExportCancelledError:
                         raise
-                    except Exception as exc:
-                        asset_error_message = getattr(exc, "message", str(exc))
+                    except Exception as combined_exc:
+                        # Preserve the old behaviour as a fallback: main
+                        # export first (libx264 if NVENC failed), then
+                        # thumbnail/preview as non-fatal assets.
                         job_service.log(
                             job_id,
                             "warning",
-                            "export_assets",
-                            asset_error_message,
-                            {"export_id": export.id, "segment_id": export.segment_id},
+                            "export_combined_fallback",
+                            getattr(
+                                combined_exc, "message", str(combined_exc)
+                            ),
+                            {"export_id": export.id, "encoder": encoder},
                         )
+                        for partial in (
+                            output_path,
+                            candidate_thumbnail,
+                            candidate_preview,
+                        ):
+                            partial.unlink(missing_ok=True)
+                        fallback_encoder = "libx264"
+                        encoder_used = fallback_encoder
+                        with timings.measure("ffmpeg_sec"):
+                            self._run_ffmpeg(
+                                self._ffmpeg_command(
+                                    source_path=source_path,
+                                    output_path=output_path,
+                                    start_sec=segment.padded_start_sec,
+                                    end_sec=segment.padded_end_sec,
+                                    mode=export.mode,
+                                    encoder=fallback_encoder,
+                                ),
+                                job_id,
+                                job_service,
+                            )
+                        try:
+                            with timings.measure("ffmpeg_sec"):
+                                self._run_ffmpeg(
+                                    self._thumbnail_command(
+                                        source_path=source_path,
+                                        output_path=candidate_thumbnail,
+                                        timestamp_sec=(
+                                            segment.representative_timestamp_sec
+                                        ),
+                                    ),
+                                    job_id,
+                                    job_service,
+                                )
+                            thumbnail_path = candidate_thumbnail
+                            with timings.measure("ffmpeg_sec"):
+                                self._run_ffmpeg(
+                                    self._preview_command(
+                                        source_path=source_path,
+                                        output_path=candidate_preview,
+                                        start_sec=segment.padded_start_sec,
+                                        end_sec=segment.padded_end_sec,
+                                        encoder=fallback_encoder,
+                                    ),
+                                    job_id,
+                                    job_service,
+                                )
+                            preview_path = candidate_preview
+                        except ExportCancelledError:
+                            raise
+                        except Exception as exc:
+                            asset_error_message = getattr(
+                                exc, "message", str(exc)
+                            )
+                            job_service.log(
+                                job_id,
+                                "warning",
+                                "export_assets",
+                                asset_error_message,
+                                {
+                                    "export_id": export.id,
+                                    "segment_id": export.segment_id,
+                                },
+                            )
                     if job_service.is_cancel_requested(job_id):
                         raise ExportCancelledError()
                     with UnitOfWork(self.db):
@@ -268,7 +332,12 @@ class ExportService:
                 )
             job_service.succeed(
                 job_id,
-                {"completed": completed, "failed": failed},
+                {
+                    "completed": completed,
+                    "failed": failed,
+                    "video_encoder": encoder_used,
+                    "timings": timings.summary(),
+                },
             )
         except Exception as exc:
             code = getattr(exc, "error_code", exc.__class__.__name__)
@@ -371,6 +440,7 @@ class ExportService:
         start_sec: float,
         end_sec: float,
         mode: str,
+        encoder: str | None = None,
     ) -> list[str]:
         ffmpeg_status = VideoToolsService(self.settings).ffmpeg_status()
         if not ffmpeg_status.resolved_path:
@@ -394,13 +464,10 @@ class ExportService:
             command.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"])
         else:
             command.extend(
+                self._video_encoder_args(encoder or self._select_video_encoder(), 20)
+            )
+            command.extend(
                 [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "20",
                     "-pix_fmt",
                     "yuv420p",
                     "-c:a",
@@ -413,6 +480,151 @@ class ExportService:
             )
         command.append(str(output_path))
         return command
+
+    _encoder_cache: dict[str, bool] = {}
+
+    def _select_video_encoder(self) -> str:
+        configured = str(
+            self.settings.export_video_encoder or "auto"
+        ).lower()
+        if configured in {"libx264", "x264"}:
+            return "libx264"
+        if configured in {"nvenc", "h264_nvenc"}:
+            return "h264_nvenc"
+        ffmpeg_status = VideoToolsService(self.settings).ffmpeg_status()
+        ffmpeg = ffmpeg_status.resolved_path
+        if not ffmpeg:
+            return "libx264"
+        cached = self._encoder_cache.get(ffmpeg)
+        if cached is None:
+            try:
+                completed = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-encoders"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
+                cached = "h264_nvenc" in completed.stdout
+            except Exception:
+                cached = False
+            self._encoder_cache[ffmpeg] = cached
+        return "h264_nvenc" if cached else "libx264"
+
+    @staticmethod
+    def _video_encoder_args(encoder: str, quality: int) -> list[str]:
+        if encoder == "h264_nvenc":
+            return [
+                "-c:v",
+                "h264_nvenc",
+                "-preset",
+                "p5",
+                "-rc",
+                "vbr",
+                "-cq",
+                str(quality),
+                "-b:v",
+                "0",
+            ]
+        return [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            str(quality),
+        ]
+
+    def _combined_export_command(
+        self,
+        *,
+        source_path: Path,
+        output_path: Path,
+        thumbnail_path: Path,
+        preview_path: Path,
+        segment: DetectionSegment,
+        mode: str,
+        encoder: str,
+    ) -> list[str]:
+        """One ffmpeg decode producing main, preview and thumbnail."""
+        ffmpeg_status = VideoToolsService(self.settings).ffmpeg_status()
+        if not ffmpeg_status.resolved_path:
+            raise ValidationAppError(
+                message="ffmpeg was not found.",
+                suggested_action="Install ffmpeg or configure AISD_FFMPEG_PATH.",
+            )
+        start_sec = segment.padded_start_sec
+        duration = max(0.01, segment.padded_end_sec - start_sec)
+        thumb_offset = max(
+            0.0, segment.representative_timestamp_sec - start_sec
+        )
+        preview_filter = (
+            "scale=trunc(min(960\\,iw)/2)*2:-2"
+        )
+        if mode == "copy":
+            filter_complex = (
+                "[0:v]split=2[prevsrc][thumbsrc];"
+                f"[prevsrc]{preview_filter}[prevout];"
+                f"[thumbsrc]trim=start={thumb_offset:.3f},"
+                "setpts=PTS-STARTPTS,scale=min(640\\,iw):-2[thumbout]"
+            )
+            main_map = ["-map", "0:v", "-map", "0:a?", "-c", "copy",
+                        "-avoid_negative_ts", "make_zero"]
+        else:
+            filter_complex = (
+                "[0:v]split=3[mainout][prevsrc][thumbsrc];"
+                f"[prevsrc]{preview_filter}[prevout];"
+                f"[thumbsrc]trim=start={thumb_offset:.3f},"
+                "setpts=PTS-STARTPTS,scale=min(640\\,iw):-2[thumbout]"
+            )
+            main_map = [
+                "-map",
+                "[mainout]",
+                "-map",
+                "0:a?",
+                *self._video_encoder_args(encoder, 20),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-movflags",
+                "+faststart",
+            ]
+        return [
+            ffmpeg_status.resolved_path,
+            "-hide_banner",
+            "-y",
+            "-ss",
+            f"{start_sec:.3f}",
+            "-i",
+            str(source_path),
+            "-t",
+            f"{duration:.3f}",
+            "-filter_complex",
+            filter_complex,
+            *main_map,
+            str(output_path),
+            "-map",
+            "[prevout]",
+            "-an",
+            *self._video_encoder_args(encoder, 24),
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(preview_path),
+            "-map",
+            "[thumbout]",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            str(thumbnail_path),
+        ]
 
     def _thumbnail_command(
         self,
@@ -449,6 +661,7 @@ class ExportService:
         output_path: Path,
         start_sec: float,
         end_sec: float,
+        encoder: str | None = None,
     ) -> list[str]:
         ffmpeg_status = VideoToolsService(self.settings).ffmpeg_status()
         if not ffmpeg_status.resolved_path:
@@ -468,12 +681,9 @@ class ExportService:
             "-t",
             f"{duration:.3f}",
             "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "24",
+            *self._video_encoder_args(
+                encoder or self._select_video_encoder(), 24
+            ),
             "-pix_fmt",
             "yuv420p",
             "-vf",

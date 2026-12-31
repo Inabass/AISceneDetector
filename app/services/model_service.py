@@ -12,7 +12,7 @@ import numpy as np
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, is_cuda_oom
+from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, get_cached_extractor, is_cuda_oom
 from app.core.config import Settings, get_settings
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
 from app.core.video.reader import OpenCVVideoReader
@@ -31,6 +31,7 @@ from app.repositories.training_segment_repository import (
 )
 from app.services.gpu_service import GpuService
 from app.services.job_service import JobService
+from app.services.performance import TimingCollector
 from app.services.settings_service import SettingsService
 from app.services.storage_service import StorageService
 from app.services.training_plan import (
@@ -237,12 +238,27 @@ class ModelService:
                 )
 
             extractor = self._validate_extractor_compatibility(features)
+            timings = TimingCollector()
             job_service.update_progress(job_id, 20, "computing_centroids")
-            positive_centroid, positive_count = self._centroid(positive_items)
+            # One pass per label: count/sum/Gram matrix are enough for
+            # both the centroid and score mean/variance, so feature
+            # chunks are no longer re-read for each statistic.
+            with timings.measure("feature_aggregation_sec"):
+                positive_aggregate = self._aggregate_features(positive_items)
+                negative_aggregate = (
+                    self._aggregate_features(negative_items)
+                    if negative_items
+                    else None
+                )
+            positive_centroid, positive_count = self._centroid_from_aggregate(
+                positive_aggregate
+            )
             negative_centroid: np.ndarray | None = None
             negative_count = 0
-            if negative_items:
-                negative_centroid, negative_count = self._centroid(negative_items)
+            if negative_aggregate is not None:
+                negative_centroid, negative_count = (
+                    self._centroid_from_aggregate(negative_aggregate)
+                )
 
             if job_service.is_cancel_requested(job_id):
                 job_service.cancel(job_id, {"stage": "computing_centroids"})
@@ -250,15 +266,19 @@ class ModelService:
                 return
 
             job_service.update_progress(job_id, 55, "estimating_threshold")
-            positive_score_stats = self._score_stats(positive_items, positive_centroid)
+            positive_score_stats = self._score_stats_from_aggregate(
+                positive_aggregate, positive_centroid
+            )
             threshold = (
                 float(requested_threshold)
                 if requested_threshold is not None
                 else self._initial_threshold(positive_score_stats)
             )
             negative_score_stats = (
-                self._score_stats(negative_items, positive_centroid)
-                if negative_items
+                self._score_stats_from_aggregate(
+                    negative_aggregate, positive_centroid
+                )
+                if negative_aggregate is not None
                 else {"count": 0, "mean": None, "std": None}
             )
             margin = 0.05 if negative_items else 0.0
@@ -377,6 +397,7 @@ class ModelService:
                     "negative_feature_count": len(negative_items),
                     "include_feedback": include_feedback,
                     "active_version_changed": active_version_changed,
+                    "timings": timings.summary(),
                 },
             )
         except Exception as exc:
@@ -533,7 +554,7 @@ class ModelService:
                     suggested_action="Use positive or negative feedback items.",
                 )
         items: list[TrainingFeatureItem] = []
-        extractor = OpenCLIPFeatureExtractor(self.settings) if feedback_items else None
+        extractor = get_cached_extractor(self.settings) if feedback_items else None
         for feedback in feedback_items:
             item = self._ensure_feedback_feature(
                 feedback,
@@ -579,7 +600,7 @@ class ModelService:
             return None
 
         if extractor is None:
-            extractor = OpenCLIPFeatureExtractor(self.settings)
+            extractor = get_cached_extractor(self.settings)
         extractor_metadata = extractor.metadata()
         cache_key = self._feedback_cache_key(feedback, extractor_metadata)
         manifest_path = self._feedback_feature_manifest_path(feedback, cache_key)
@@ -791,42 +812,52 @@ class ModelService:
                 )
         return extractor
 
-    def _centroid(self, items: list[TrainingFeatureItem]) -> tuple[np.ndarray, int]:
+    def _aggregate_features(
+        self, items: list[TrainingFeatureItem]
+    ) -> dict[str, Any]:
         total: np.ndarray | None = None
+        gram: np.ndarray | None = None
         count = 0
         for vectors in self._iter_vectors(items):
-            batch = vectors.astype(np.float32, copy=False)
-            batch_sum = batch.sum(axis=0, dtype=np.float64)
+            batch = vectors.astype(np.float64, copy=False)
+            batch_sum = batch.sum(axis=0)
+            batch_gram = batch.T @ batch
             total = batch_sum if total is None else total + batch_sum
+            gram = batch_gram if gram is None else gram + batch_gram
             count += int(batch.shape[0])
-        if total is None or count == 0:
-            raise ValidationAppError(message="Feature set contains no vectors.")
-        centroid = (total / count).astype(np.float32)
+        if total is None or gram is None or count == 0:
+            raise ValidationAppError(
+                message="Feature set contains no vectors."
+            )
+        return {"count": count, "sum": total, "gram": gram}
+
+    @staticmethod
+    def _centroid_from_aggregate(
+        aggregate: dict[str, Any],
+    ) -> tuple[np.ndarray, int]:
+        count = int(aggregate["count"])
+        centroid = (aggregate["sum"] / count).astype(np.float32)
         norm = float(np.linalg.norm(centroid))
         if norm > 0:
             centroid = centroid / norm
         return centroid, count
 
-    def _score_stats(
-        self,
-        items: list[TrainingFeatureItem],
-        centroid: np.ndarray,
+    @staticmethod
+    def _score_stats_from_aggregate(
+        aggregate: dict[str, Any], centroid: np.ndarray
     ) -> dict[str, float | int | None]:
-        count = 0
-        mean = 0.0
-        m2 = 0.0
-        for vectors in self._iter_vectors(items):
-            batch = vectors.astype(np.float32, copy=False)
-            scores = batch @ centroid
-            for score in scores:
-                count += 1
-                delta = float(score) - mean
-                mean += delta / count
-                m2 += delta * (float(score) - mean)
+        count = int(aggregate["count"])
         if count == 0:
             return {"count": 0, "mean": None, "std": None}
-        variance = m2 / count
-        return {"count": count, "mean": mean, "std": float(np.sqrt(variance))}
+        center = centroid.astype(np.float64, copy=False)
+        mean = float(aggregate["sum"] @ center / count)
+        second_moment = float(center @ aggregate["gram"] @ center / count)
+        variance = max(0.0, second_moment - mean * mean)
+        return {
+            "count": count,
+            "mean": mean,
+            "std": float(np.sqrt(variance)),
+        }
 
     def _iter_vectors(
         self,

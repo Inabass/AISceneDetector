@@ -125,6 +125,9 @@ class _FakeExtractor:
 
 
 class _FakeSampler:
+    def __init__(self, settings=None) -> None:
+        self.settings = settings
+
     def sample_labeled_ranges(self, path, ranges, interval_sec):
         for label, start, end in ranges:
             timestamp = start
@@ -157,8 +160,8 @@ def test_segment_feature_extraction_readiness_and_stale_invalidation(
         lambda self: None,
     )
     monkeypatch.setattr(
-        "app.services.feature_service.OpenCLIPFeatureExtractor",
-        _FakeExtractor,
+        "app.services.feature_service.get_cached_extractor",
+        lambda settings: _FakeExtractor(settings),
     )
     monkeypatch.setattr(
         "app.services.feature_service.FrameSampler", _FakeSampler

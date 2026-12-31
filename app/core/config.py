@@ -29,8 +29,8 @@ class Settings(BaseSettings):
 
     cuda_enabled: bool = True
     cpu_diagnostic_enabled: bool = False
-    default_training_batch_size: int = 64
-    default_detection_batch_size: int = 64
+    default_training_batch_size: int = 256
+    default_detection_batch_size: int = 256
     auto_batch_reduction: bool = True
     default_frame_interval_sec: float = 1.0
     default_smoothing_window_sec: float = 3.0
@@ -43,6 +43,14 @@ class Settings(BaseSettings):
     openclip_model_name: str = "ViT-B-32"
     openclip_pretrained: str = "laion2b_s34b_b79k"
     openclip_feature_dtype: str = "float16"
+    # auto: ffmpeg/NVDEC when available, otherwise OpenCV.
+    frame_extractor: str = "auto"
+    # auto: NVENC when available, otherwise libx264.
+    export_video_encoder: str = "auto"
+    detection_feature_cache_enabled: bool = True
+    feature_chunk_frames: int = 1024
+    job_cancel_poll_interval_sec: float = 0.5
+    job_progress_min_interval_sec: float = 1.0
 
     request_log_enabled: bool = True
 

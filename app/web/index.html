@@ -570,6 +570,12 @@
           <label>batch_size
             <input id="batchSize" type="number" min="1" step="1" placeholder="設定値">
           </label>
+          <label>二段階検出（粗→細、高速だが短いシーンは取りこぼす可能性あり）
+            <input id="twoStageDetection" type="checkbox">
+          </label>
+          <label>coarse_interval_sec
+            <input id="coarseInterval" type="number" min="0.1" step="0.1" placeholder="5秒または間隔×5">
+          </label>
         </div>
         <div class="actions">
           <button id="runDetection">検出を開始</button>
@@ -1926,6 +1932,12 @@
           }
           if ($("batchSize").value !== "") {
             form.append("batch_size", $("batchSize").value);
+          }
+          if ($("twoStageDetection").checked) {
+            form.append("two_stage", "true");
+            if ($("coarseInterval").value !== "") {
+              form.append("coarse_interval_sec", $("coarseInterval").value);
+            }
           }
           form.append("file", file);
           button.disabled = true;

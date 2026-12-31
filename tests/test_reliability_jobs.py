@@ -234,13 +234,12 @@ def test_rollback_during_training_is_not_overwritten(
     )
     monkeypatch.setattr(
         service,
-        "_centroid",
-        lambda items: (np.ones(4, dtype=np.float32), 1),
-    )
-    monkeypatch.setattr(
-        service,
-        "_score_stats",
-        lambda items, centroid: {"count": 1, "mean": 1.0, "std": 0.0},
+        "_aggregate_features",
+        lambda items: {
+            "count": 1,
+            "sum": np.ones(4, dtype=np.float64),
+            "gram": np.ones((4, 4), dtype=np.float64),
+        },
     )
 
     def write_artifacts(*, temp_dir, **kwargs):

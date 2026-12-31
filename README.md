@@ -71,10 +71,14 @@ AISD_FFMPEG_PATH=C:\ProgramData\chocolatey\bin\ffmpeg.exe
 AISD_FFPROBE_PATH=C:\ProgramData\chocolatey\bin\ffprobe.exe
 AISD_STORAGE_ROOT=data
 AISD_DEFAULT_FRAME_INTERVAL_SEC=1.0
-AISD_DEFAULT_DETECTION_BATCH_SIZE=64
+AISD_DEFAULT_DETECTION_BATCH_SIZE=256
 AISD_OPENCLIP_MODEL_NAME=ViT-B-32
 AISD_OPENCLIP_PRETRAINED=laion2b_s34b_b79k
 AISD_REQUEST_LOG_ENABLED=true
+AISD_FRAME_EXTRACTOR=auto
+AISD_EXPORT_VIDEO_ENCODER=auto
+AISD_DETECTION_FEATURE_CACHE_ENABLED=true
+AISD_FEATURE_CHUNK_FRAMES=1024
 ```
 
 ## Python と PyTorch
@@ -552,7 +556,7 @@ AISD_DEFAULT_MAX_SEGMENT_DURATION_SEC
 
 検出済みシーン区間をffmpegで切り出します。既定は境界が正確な `reencode` modeです。高速に切り出したい場合は `copy` modeも選べますが、キーフレーム都合で指定区間より前から始まるなど、開始・終了位置がずれる場合があります。
 
-Exportジョブは、切り出し動画に加えて確認用のサムネイルと軽量プレビューも生成します。
+Exportジョブは、切り出し動画に加えて確認用のサムネイルと軽量プレビューも生成します。通常は1回のffmpegで3出力を同時生成し、`AISD_EXPORT_VIDEO_ENCODER=auto` ではNVENCが使えれば `h264_nvenc`、使えなければ `libx264` を使います。複合出力に失敗した場合は従来の個別生成へフォールバックします。
 
 保存先:
 
@@ -678,6 +682,16 @@ curl.exe -X POST "http://127.0.0.1:8000/api/v1/jobs/1/cancel"
 キャンセルは処理の安全な境界で反映されます（開始前のジョブは即時キャンセルされます）。Exportでffmpeg実行中の場合はプロセスを終了し、途中の出力ファイルは削除されます。サーバー再起動時に実行中・待機中だったジョブは `INTERRUPTED` として失敗扱いになり、再試行できます。
 
 Web UIでは、`ジョブ` タブから直近ジョブ、詳細、ログを確認できます。実行中ジョブには `キャンセル` ボタン、`failed` / `cancelled` のジョブには `再試行` ボタンが表示されます。画面側のジョブ完了待ちは2時間でタイムアウトしますが、ジョブ自体は継続している場合があるため、その場合はジョブタブで状態を確認してください。
+
+## 効率化と計測
+
+- OpenCLIPモデルはプロセス内でキャッシュされ、ジョブごとに読み直しません。前処理のresize/crop/正規化はGPU側で行います。
+- フレーム抽出は既定でffmpeg/NVDECを試し、224x224へ縮小済みのフレームだけを受け取ります。使えない場合はOpenCVへフォールバックします。`AISD_FRAME_EXTRACTOR=opencv` で固定できます。
+- デコードとGPU推論はproducer-consumerで並行化されます。キャンセル確認と進捗DB更新は間引きます。
+- 特徴量chunkは既定1024フレーム単位でまとめます。モデル学習は特徴量を1周だけ読み、centroidとscore統計を同時に導出します。
+- 検出特徴量は動画SHA・frame interval・extractor設定でキャッシュされます。同じ動画を別モデルや別thresholdで再検出する場合はOpenCLIPを回し直しません。
+- 検出では任意で二段階検出を選べます。粗い間隔で候補を探し、候補周辺だけ細かい間隔で再検出します。高速ですが、粗いサンプルの間に収まる短いシーンは取りこぼす可能性があります。
+- ジョブ結果のcheckpointには `timings` として、デコード待ち・前処理・GPU・キャッシュ・ffmpegなどの所要時間が入ります。
 
 ## ストレージ確認とcleanup
 

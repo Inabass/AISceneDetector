@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 
@@ -9,6 +9,7 @@ class ExtractedFeatures:
     dtype: str
     shape: tuple[int, ...]
     extractor_metadata: dict[str, Any]
+    timings: dict[str, float] = field(default_factory=dict)
 
 
 class FeatureExtractor(ABC):

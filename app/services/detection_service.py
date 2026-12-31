@@ -10,7 +10,12 @@ import numpy as np
 from fastapi import UploadFile
 from sqlalchemy.orm import Session
 
-from app.core.ai.openclip_extractor import OpenCLIPFeatureExtractor, is_cuda_oom
+from app.core.ai.openclip_extractor import (
+    OpenCLIPFeatureExtractor,
+    extractor_metadata_for_settings,
+    get_cached_extractor,
+    is_cuda_oom,
+)
 from app.core.config import Settings, get_settings
 from app.core.errors import ConflictError, NotFoundError, ValidationAppError
 from app.core.video.frame_sampler import FrameSampler
@@ -24,7 +29,13 @@ from app.repositories.detection_repository import DetectionRepository
 from app.repositories.export_repository import ExportRepository
 from app.repositories.feedback_repository import FeedbackRepository
 from app.repositories.model_repository import ModelRepository
+from app.services.detection_feature_cache import (
+    DetectionFeatureCache,
+    detection_cache_key,
+)
 from app.services.gpu_service import GpuService
+from app.services.performance import CancelChecker, ProgressReporter, TimingCollector
+from app.services.pipeline import prefetch_batches
 from app.services.job_service import JobService
 from app.services.settings_service import SettingsService
 from app.services.storage_service import StorageService
@@ -50,6 +61,8 @@ class DetectionService:
         frame_interval_sec: float | None = None,
         batch_size: int | None = None,
         threshold: float | None = None,
+        two_stage: bool = False,
+        coarse_interval_sec: float | None = None,
     ) -> int:
         if not upload.filename:
             raise ValidationAppError(
@@ -95,6 +108,21 @@ class DetectionService:
                 message="threshold must be between 0.0 and 1.0.",
                 detail={"threshold": threshold},
             )
+        coarse_interval = (
+            float(coarse_interval_sec)
+            if coarse_interval_sec is not None
+            else max(interval * 5, 5.0)
+        )
+        if two_stage and (
+            not math.isfinite(coarse_interval) or coarse_interval <= interval
+        ):
+            raise ValidationAppError(
+                message="coarse_interval_sec must exceed frame_interval_sec.",
+                detail={
+                    "frame_interval_sec": interval,
+                    "coarse_interval_sec": coarse_interval,
+                },
+            )
 
         model_version = self._resolve_model_version(model_id, model_version_id)
         GpuService(self.settings).require_cuda_available()
@@ -120,6 +148,8 @@ class DetectionService:
                 "frame_interval_sec": interval,
                 "batch_size": batch,
                 "threshold": threshold,
+                "two_stage": bool(two_stage),
+                "coarse_interval_sec": coarse_interval if two_stage else None,
             }
             detection = DetectionResult(
                 source_video_path=self.storage.relative_path(destination),
@@ -153,6 +183,10 @@ class DetectionService:
                         "frame_interval_sec": interval,
                         "batch_size": batch,
                         "threshold": threshold,
+                        "two_stage": bool(two_stage),
+                        "coarse_interval_sec": (
+                            coarse_interval if two_stage else None
+                        ),
                     },
                     commit=False,
                 )
@@ -212,9 +246,9 @@ class DetectionService:
         params = json.loads(job.params_json or "{}")
         timeline_path: Path | None = None
         temp_timeline_path: Path | None = None
+        timings = TimingCollector()
         try:
             if not job_service.start(job_id, "loading_detection"):
-                # Cancelled before starting (or a duplicate runner).
                 self.db.expire_all()
                 job = job_service._require_job(job_id)
                 if job.status == "cancelled":
@@ -224,7 +258,9 @@ class DetectionService:
                             detection.status = "cancelled"
                 return
             detection = self.get_detection(int(params["detection_id"]))
-            model_version = self._require_model_version(int(params["model_version_id"]))
+            model_version = self._require_model_version(
+                int(params["model_version_id"])
+            )
             model_payload = self._load_model_payload(model_version)
             threshold = (
                 float(params["threshold"])
@@ -234,108 +270,165 @@ class DetectionService:
             margin = float(model_payload["thresholds"].get("margin") or 0.0)
             batch_size = max(1, int(params["batch_size"]))
             interval = float(params["frame_interval_sec"])
+            two_stage = bool(params.get("two_stage"))
+            coarse_interval = float(
+                params.get("coarse_interval_sec") or max(interval * 5, 5.0)
+            )
+            if two_stage and coarse_interval <= interval:
+                raise ValidationAppError(
+                    message="coarse_interval_sec must exceed frame_interval_sec.",
+                    detail={
+                        "frame_interval_sec": interval,
+                        "coarse_interval_sec": coarse_interval,
+                    },
+                )
 
-            video_path = self.storage.resolve_storage_path(detection.source_video_path)
+            video_path = self.storage.resolve_storage_path(
+                detection.source_video_path
+            )
             timeline_path = self._timeline_output_path(detection.id, job_id)
             temp_timeline_path = timeline_path.with_suffix(".json.tmp")
             timeline_path.parent.mkdir(parents=True, exist_ok=True)
-            extractor = OpenCLIPFeatureExtractor(self.settings)
-            if extractor.metadata() != model_payload["extractor"]:
+            current_extractor = extractor_metadata_for_settings(self.settings)
+            if current_extractor != model_payload["extractor"]:
                 raise ValidationAppError(
                     message="Current extractor settings do not match the model version.",
                     detail={
-                        "current_extractor": extractor.metadata(),
+                        "current_extractor": current_extractor,
                         "model_extractor": model_payload["extractor"],
                     },
                     suggested_action="Use the same OpenCLIP settings or train a new model version.",
                 )
-            sampler = FrameSampler()
 
             with UnitOfWork(self.db):
                 detection.status = "running"
 
-            stats = _DetectionStats()
-            frame_batch: list[Any] = []
-            sample_batch: list[tuple[int, float]] = []
-            current_batch_size = batch_size
-
-            header = self._timeline_header(
-                detection,
-                model_version,
-                threshold,
-                margin,
-                interval,
+            cancel_checker = CancelChecker(
+                job_service,
+                job_id,
+                self.settings.job_cancel_poll_interval_sec,
             )
+            progress = ProgressReporter(
+                job_service,
+                job_id,
+                self.settings.job_progress_min_interval_sec,
+            )
+            stats = _DetectionStats()
+            cache_hit = False
+            header = self._timeline_header(
+                detection, model_version, threshold, margin, interval
+            )
+            progress.update(5, "sampling_frames", force=True)
             with _TimelineWriter(temp_timeline_path, header) as writer:
-                job_service.update_progress(job_id, 5, "sampling_frames")
-                for sample in sampler.sample(video_path, interval):
-                    if job_service.is_cancel_requested(job_id):
+                if two_stage:
+                    points, cache_hit, cancelled = self._two_stage_points(
+                        detection=detection,
+                        video_path=video_path,
+                        interval=interval,
+                        coarse_interval=coarse_interval,
+                        batch_size=batch_size,
+                        model_payload=model_payload,
+                        threshold=threshold,
+                        margin=margin,
+                        job_id=job_id,
+                        job_service=job_service,
+                        cancel_checker=cancel_checker,
+                        progress=progress,
+                        timings=timings,
+                    )
+                    if cancelled:
+                        for point in points:
+                            stats.add(point)
+                            writer.write_point(point)
                         summary = stats.summary("cancelled")
                         writer.finish(summary)
                         temp_timeline_path.replace(timeline_path)
-                        self._mark_detection_cancelled(detection, timeline_path, stats)
+                        self._mark_detection_cancelled(
+                            detection, timeline_path, stats
+                        )
                         job_service.cancel(
                             job_id,
                             {
                                 "detection_id": detection.id,
-                                "timeline_path": self.storage.relative_path(timeline_path),
+                                "timeline_path": self.storage.relative_path(
+                                    timeline_path
+                                ),
                                 "processed_frames": stats.processed_frames,
+                                "timings": timings.summary(),
                             },
                         )
                         return
-
-                    frame_batch.append(sample.rgb_frame)
-                    sample_batch.append((sample.frame_index, sample.timestamp_sec))
-                    if len(frame_batch) >= current_batch_size:
-                        current_batch_size = self._process_detection_batch(
-                            extractor,
-                            frame_batch,
-                            sample_batch,
-                            model_payload,
-                            threshold,
-                            margin,
-                            writer,
-                            stats,
-                            job_id,
-                            job_service,
-                            current_batch_size,
+                    for point in points:
+                        stats.add(point)
+                        writer.write_point(point)
+                else:
+                    for vectors, samples, batch_cache_hit in (
+                        self._iter_detection_batches(
+                            detection=detection,
+                            video_path=video_path,
+                            interval=interval,
+                            batch_size=batch_size,
+                            job_id=job_id,
+                            job_service=job_service,
+                            timings=timings,
                         )
-                        frame_batch = []
-                        sample_batch = []
-                        job_service.update_progress(
-                            job_id,
-                            self._progress_from_timestamp(
-                                sample.timestamp_sec,
-                                detection.duration,
-                            ),
-                            "running_inference",
-                        )
-                if frame_batch:
-                    current_batch_size = self._process_detection_batch(
-                        extractor,
-                        frame_batch,
-                        sample_batch,
-                        model_payload,
-                        threshold,
-                        margin,
-                        writer,
-                        stats,
-                        job_id,
-                        job_service,
-                        current_batch_size,
-                    )
+                    ):
+                        cache_hit = cache_hit or batch_cache_hit
+                        if cancel_checker.is_cancel_requested():
+                            summary = stats.summary("cancelled")
+                            writer.finish(summary)
+                            temp_timeline_path.replace(timeline_path)
+                            self._mark_detection_cancelled(
+                                detection, timeline_path, stats
+                            )
+                            job_service.cancel(
+                                job_id,
+                                {
+                                    "detection_id": detection.id,
+                                    "timeline_path": self.storage.relative_path(
+                                        timeline_path
+                                    ),
+                                    "processed_frames": stats.processed_frames,
+                                    "timings": timings.summary(),
+                                },
+                            )
+                            return
+                        with timings.measure("scoring_sec"):
+                            for point in self._score_vectors(
+                                vectors,
+                                samples,
+                                model_payload,
+                                threshold,
+                                margin,
+                            ):
+                                stats.add(point)
+                                writer.write_point(point)
+                        if samples:
+                            progress.update(
+                                self._progress_from_timestamp(
+                                    samples[-1][1], detection.duration
+                                ),
+                                "running_inference",
+                            )
                 summary = stats.summary("succeeded")
                 writer.finish(summary)
             temp_timeline_path.replace(timeline_path)
 
             with UnitOfWork(self.db):
                 detection.status = "succeeded"
-                detection.timeline_path = self.storage.relative_path(timeline_path)
-                detection.summary_json = json.dumps(summary, ensure_ascii=True)
-            segments = self.generate_segments(detection.id)
+                detection.timeline_path = self.storage.relative_path(
+                    timeline_path
+                )
+                detection.summary_json = json.dumps(
+                    summary, ensure_ascii=True
+                )
+            with timings.measure("segment_generation_sec"):
+                segments = self.generate_segments(detection.id)
             summary = {**summary, "segment_count": len(segments)}
             with UnitOfWork(self.db):
-                detection.summary_json = json.dumps(summary, ensure_ascii=True)
+                detection.summary_json = json.dumps(
+                    summary, ensure_ascii=True
+                )
             job_service.succeed(
                 job_id,
                 {
@@ -344,6 +437,9 @@ class DetectionService:
                     "processed_frames": stats.processed_frames,
                     "positive_frames": stats.positive_frames,
                     "segment_count": len(segments),
+                    "feature_cache_hit": cache_hit,
+                    "two_stage": two_stage,
+                    "timings": timings.summary(),
                 },
             )
         except Exception as exc:
@@ -352,7 +448,9 @@ class DetectionService:
             code = getattr(exc, "error_code", exc.__class__.__name__)
             message = getattr(exc, "message", str(exc))
             try:
-                detection = self.get_detection(int(params.get("detection_id", 0)))
+                detection = self.get_detection(
+                    int(params.get("detection_id", 0))
+                )
                 with UnitOfWork(self.db):
                     detection.status = "failed"
                     detection.summary_json = json.dumps(
@@ -363,6 +461,294 @@ class DetectionService:
                 pass
             job_service.fail(job_id, code, message)
             job_service.log(job_id, "error", "detection", message)
+
+    def _iter_detection_batches(
+        self,
+        *,
+        detection: DetectionResult,
+        video_path: Path,
+        interval: float,
+        batch_size: int,
+        job_id: int,
+        job_service: JobService,
+        timings: TimingCollector,
+        ranges: list[tuple[float, float | None]] | None = None,
+        use_cache: bool = True,
+    ):
+        """Yield (vectors, samples, cache_hit), caching whole-video runs."""
+        whole_video = not ranges or ranges == [(0.0, None)]
+        cache = DetectionFeatureCache(self.settings)
+        cache_key = detection_cache_key(
+            source_sha256=detection.source_sha256,
+            frame_interval_sec=interval,
+            extractor_metadata=extractor_metadata_for_settings(
+                self.settings
+            ),
+            frame_extractor=self.settings.frame_extractor,
+        )
+        if (
+            use_cache
+            and whole_video
+            and self.settings.detection_feature_cache_enabled
+        ):
+            with timings.measure("cache_load_sec"):
+                manifest = cache.load(cache_key)
+            if manifest is not None:
+                yield from (
+                    (vectors, samples, True)
+                    for vectors, samples in cache.iter_batches(
+                        manifest, batch_size
+                    )
+                )
+                return
+
+        extractor = get_cached_extractor(self.settings)
+        sampler = FrameSampler(self.settings)
+        if whole_video:
+            sample_iter = sampler.sample(video_path, interval)
+        else:
+            sample_iter = (
+                sample
+                for start, end in (ranges or [])
+                for sample in sampler.sample_range(
+                    video_path,
+                    start,
+                    end if end is not None else float("inf"),
+                    interval,
+                )
+            )
+        writer = None
+        if (
+            use_cache
+            and whole_video
+            and self.settings.detection_feature_cache_enabled
+        ):
+            writer = cache.writer(
+                cache_key,
+                source_sha256=detection.source_sha256,
+                frame_interval_sec=interval,
+                extractor_metadata=extractor.metadata(),
+                job_id=job_id,
+            )
+        current_batch_size = batch_size
+        completed = False
+        try:
+            batches = prefetch_batches(sample_iter, batch_size)
+            while True:
+                wait_started = __import__("time").perf_counter()
+                try:
+                    batch = next(batches)
+                except StopIteration:
+                    break
+                timings.add(
+                    "decode_wait_sec",
+                    __import__("time").perf_counter() - wait_started,
+                )
+                frames = [sample.rgb_frame for sample in batch]
+                samples = [
+                    (sample.frame_index, sample.timestamp_sec)
+                    for sample in batch
+                ]
+                vectors, current_batch_size = (
+                    self._encode_with_batch_reduction(
+                        extractor,
+                        frames,
+                        current_batch_size,
+                        job_id,
+                        job_service,
+                        timings,
+                    )
+                )
+                if writer is not None:
+                    with timings.measure("cache_write_sec"):
+                        writer.add(vectors, samples)
+                yield vectors, samples, False
+            completed = True
+            if writer is not None:
+                with timings.measure("cache_write_sec"):
+                    writer.finalize()
+        finally:
+            if writer is not None and not completed:
+                writer.abort()
+
+    def _two_stage_points(
+        self,
+        *,
+        detection: DetectionResult,
+        video_path: Path,
+        interval: float,
+        coarse_interval: float,
+        batch_size: int,
+        model_payload: dict[str, Any],
+        threshold: float,
+        margin: float,
+        job_id: int,
+        job_service: JobService,
+        cancel_checker: CancelChecker,
+        progress: ProgressReporter,
+        timings: TimingCollector,
+    ) -> tuple[list[dict[str, Any]], bool, bool]:
+        coarse_points: list[dict[str, Any]] = []
+        cache_hit = False
+        for vectors, samples, batch_cache_hit in self._iter_detection_batches(
+            detection=detection,
+            video_path=video_path,
+            interval=coarse_interval,
+            batch_size=batch_size,
+            job_id=job_id,
+            job_service=job_service,
+            timings=timings,
+        ):
+            cache_hit = cache_hit or batch_cache_hit
+            if cancel_checker.is_cancel_requested():
+                return coarse_points, cache_hit, True
+            coarse_points.extend(
+                self._score_vectors(
+                    vectors, samples, model_payload, threshold, margin
+                )
+            )
+            if samples:
+                progress.update(
+                    min(
+                        50,
+                        self._progress_from_timestamp(
+                            samples[-1][1], detection.duration
+                        )
+                        // 2,
+                    ),
+                    "coarse_detection",
+                )
+        # Refine around points that are positive or close enough that a
+        # short scene between coarse samples could cross threshold.
+        near_threshold = max(0.0, threshold - 0.1)
+        windows: list[tuple[float, float]] = []
+        duration = float(detection.duration or 0.0)
+        for point in coarse_points:
+            if float(point["positive_score"]) < near_threshold:
+                continue
+            start = max(
+                0.0, float(point["timestamp_sec"]) - coarse_interval
+            )
+            end = float(point["timestamp_sec"]) + coarse_interval
+            if duration:
+                end = min(duration, end)
+            if windows and start <= windows[-1][1]:
+                windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+            else:
+                windows.append((start, end))
+        if not windows:
+            return coarse_points, cache_hit, False
+        covered = sum(end - start for start, end in windows)
+        if duration and covered / duration > 0.8:
+            # Refining almost everything costs more than a normal run;
+            # fall back to the cached whole-video fine pass.
+            points = []
+            for vectors, samples, batch_cache_hit in (
+                self._iter_detection_batches(
+                    detection=detection,
+                    video_path=video_path,
+                    interval=interval,
+                    batch_size=batch_size,
+                    job_id=job_id,
+                    job_service=job_service,
+                    timings=timings,
+                )
+            ):
+                cache_hit = cache_hit or batch_cache_hit
+                if cancel_checker.is_cancel_requested():
+                    return points, cache_hit, True
+                points.extend(
+                    self._score_vectors(
+                        vectors, samples, model_payload, threshold, margin
+                    )
+                )
+            return points, cache_hit, False
+
+        fine_points: list[dict[str, Any]] = []
+        for vectors, samples, _hit in self._iter_detection_batches(
+            detection=detection,
+            video_path=video_path,
+            interval=interval,
+            batch_size=batch_size,
+            job_id=job_id,
+            job_service=job_service,
+            timings=timings,
+            ranges=[(start, end) for start, end in windows],
+            use_cache=False,
+        ):
+            if cancel_checker.is_cancel_requested():
+                return fine_points, cache_hit, True
+            fine_points.extend(
+                self._score_vectors(
+                    vectors, samples, model_payload, threshold, margin
+                )
+            )
+            if samples:
+                progress.update(
+                    50
+                    + self._progress_from_timestamp(
+                        samples[-1][1], detection.duration
+                    )
+                    // 2,
+                    "refining_detection",
+                )
+        merged: dict[float, dict[str, Any]] = {}
+        for point in coarse_points:
+            timestamp = float(point["timestamp_sec"])
+            if any(start <= timestamp < end for start, end in windows):
+                continue
+            merged[round(timestamp, 3)] = point
+        for point in fine_points:
+            merged[round(float(point["timestamp_sec"]), 3)] = point
+        return [merged[key] for key in sorted(merged)], cache_hit, False
+
+    def _score_vectors(
+        self,
+        vectors: np.ndarray,
+        sample_batch: list[tuple[int, float]],
+        model_payload: dict[str, Any],
+        threshold: float,
+        margin: float,
+    ) -> list[dict[str, Any]]:
+        positive_centroid = model_payload["positive_centroid"]
+        negative_centroid = model_payload["negative_centroid"]
+        float_vectors = vectors.astype(np.float32, copy=False)
+        positive_scores = float_vectors @ positive_centroid
+        negative_scores = (
+            float_vectors @ negative_centroid
+            if negative_centroid is not None
+            else np.zeros_like(positive_scores)
+        )
+        points = []
+        for index, (frame_index, timestamp_sec) in enumerate(sample_batch):
+            positive_score = float(positive_scores[index])
+            negative_score = (
+                float(negative_scores[index])
+                if negative_centroid is not None
+                else None
+            )
+            margin_score = (
+                positive_score - negative_score
+                if negative_score is not None
+                else None
+            )
+            points.append(
+                {
+                    "frame_index": frame_index,
+                    "timestamp_sec": timestamp_sec,
+                    "positive_score": positive_score,
+                    "negative_score": negative_score,
+                    "margin_score": margin_score,
+                    "matcher_score": positive_score,
+                    "confidence": self._clamp01(positive_score),
+                    "threshold": threshold,
+                    "margin": margin,
+                    "score_schema": "cosine_centroid_v1",
+                    "is_positive": positive_score >= threshold
+                    and (margin_score is None or margin_score >= margin),
+                }
+            )
+        return points
 
     def list_segments(self, detection_id: int) -> list[DetectionSegment]:
         detection = self.get_detection(detection_id)
@@ -1062,6 +1448,7 @@ class DetectionService:
         current_batch_size: int,
         job_id: int,
         job_service: JobService,
+        timings: TimingCollector | None = None,
     ) -> tuple[np.ndarray, int]:
         outputs: list[np.ndarray] = []
         index = 0
@@ -1070,7 +1457,11 @@ class DetectionService:
             while True:
                 try:
                     subset = frame_batch[index : index + size]
-                    outputs.append(extractor.encode_frames(subset).vectors)
+                    encoded = extractor.encode_frames(subset)
+                    if timings is not None:
+                        for name, seconds in encoded.timings.items():
+                            timings.add(name, seconds)
+                    outputs.append(encoded.vectors)
                     index += size
                     break
                 except Exception as exc:

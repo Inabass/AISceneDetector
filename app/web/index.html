@@ -484,6 +484,7 @@
           <button class="secondary" id="loadJobs">ジョブ一覧を更新</button>
           <button class="secondary" id="loadJobDetail">ジョブ詳細を表示</button>
           <button class="secondary" id="loadJobLogs">ジョブログを表示</button>
+          <button class="secondary" id="cancelJob">選択中ジョブをキャンセル</button>
         </div>
         <div class="result" id="jobResult">ジョブの状態とログを確認できます。</div>
         <div class="list" id="jobsList"></div>
@@ -1112,25 +1113,34 @@
         }
       }
 
-      async function pollJob(jobId, targetId) {
+      const JOB_POLL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+
+      async function pollJob(jobId, targetId, timeoutMs = JOB_POLL_TIMEOUT_MS) {
         state.lastJobId = jobId;
         renderSelectionBar();
         $("jobId").value = jobId;
+        const deadline = Date.now() + timeoutMs;
         for (;;) {
           const job = await api(`/api/v1/jobs/${jobId}`);
           print(targetId, job);
           if (["succeeded", "failed", "cancelled"].includes(job.status)) {
             return job;
           }
+          if (Date.now() >= deadline) {
+            throw new Error(
+              `ジョブ ${jobId} の完了待ちをタイムアウトしました。ジョブ自体は継続している可能性があります。ジョブタブで状態を確認してください。`,
+            );
+          }
           await new Promise((resolve) => setTimeout(resolve, 1500));
         }
       }
 
-      async function pollJobs(jobIds, targetId) {
+      async function pollJobs(jobIds, targetId, timeoutMs = JOB_POLL_TIMEOUT_MS) {
         if (!jobIds.length) return [];
         state.lastJobId = jobIds[jobIds.length - 1];
         $("jobId").value = state.lastJobId;
         renderSelectionBar();
+        const deadline = Date.now() + timeoutMs;
         for (;;) {
           const jobs = await Promise.all(jobIds.map((jobId) => api(`/api/v1/jobs/${jobId}`)));
           const finished = jobs.filter((job) => ["succeeded", "failed", "cancelled"].includes(job.status));
@@ -1144,6 +1154,11 @@
           });
           if (finished.length === jobs.length) {
             return jobs;
+          }
+          if (Date.now() >= deadline) {
+            throw new Error(
+              "ジョブ完了待ちをタイムアウトしました。ジョブ自体は継続している可能性があります。ジョブタブで状態を確認してください。",
+            );
           }
           await new Promise((resolve) => setTimeout(resolve, 2000));
         }
@@ -1165,6 +1180,8 @@
             <div class="actions">
               <button class="secondary" data-job="${job.id}">このジョブを選択</button>
               ${["failed", "cancelled"].includes(job.status) ? `<button class="secondary" data-retry-job="${job.id}">再試行</button>` : ""}
+              ${["queued", "running"].includes(job.status) ? `<button class="secondary" data-cancel-job="${job.id}">キャンセル</button>` : ""}
+              ${job.status === "cancel_requested" ? `<button class="secondary" disabled>キャンセル要求済み</button>` : ""}
             </div>
           </div>
         `).join("") || empty("ジョブはまだありません。");
@@ -1178,6 +1195,12 @@
         $("jobsList").querySelectorAll("[data-retry-job]").forEach((button) => {
           button.addEventListener("click", async () => {
             await retryJob(Number(button.dataset.retryJob));
+          });
+        });
+        $("jobsList").querySelectorAll("[data-cancel-job]").forEach((button) => {
+          button.addEventListener("click", async () => {
+            button.disabled = true;
+            await cancelJob(Number(button.dataset.cancelJob));
           });
         });
       }
@@ -1201,6 +1224,22 @@
         `).join("") || "<p>ログはありません。</p>";
       }
 
+      async function cancelJob(jobId) {
+        if (!jobId) {
+          print("jobResult", "ジョブIDを選択してください。");
+          return;
+        }
+        if (!confirm(`ジョブ ${jobId} をキャンセルしますか？`)) return;
+        try {
+          const job = await api(`/api/v1/jobs/${jobId}/cancel`, { method: "POST" });
+          $("jobId").value = job.id;
+          print("jobResult", job);
+          await loadJobs();
+        } catch (error) {
+          print("jobResult", error.message);
+        }
+      }
+
       async function retryJob(jobId) {
         try {
           const job = await api(`/api/v1/jobs/${jobId}/retry`, { method: "POST" });
@@ -1211,6 +1250,10 @@
           print("jobResult", error.message);
         }
       }
+
+      $("cancelJob").addEventListener("click", async () => {
+        await cancelJob(Number($("jobId").value));
+      });
 
       $("loadJobs").addEventListener("click", async () => {
         try {

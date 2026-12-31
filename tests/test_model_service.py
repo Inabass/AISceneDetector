@@ -52,6 +52,7 @@ def test_model_training_job_stores_normalized_params(
         "feature_ids": [1, 3],
         "include_feedback": False,
         "feedback_ids": None,
+        "base_active_version_id": None,
     }
 
 

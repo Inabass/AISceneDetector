@@ -1,5 +1,6 @@
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,10 @@ from app.repositories.export_repository import ExportRepository
 from app.services.job_service import JobService
 from app.services.storage_service import StorageService
 from app.services.video_tools_service import VideoToolsService
+
+
+class ExportCancelledError(Exception):
+    """Raised when ffmpeg is stopped because the job was cancelled."""
 
 
 class ExportService:
@@ -128,6 +133,9 @@ class ExportService:
                         {"completed": completed, "failed": failed},
                     )
                     return
+                output_path = None
+                candidate_thumbnail = None
+                candidate_preview = None
                 try:
                     if export.segment_id is None:
                         raise ValidationAppError(
@@ -150,7 +158,7 @@ class ExportService:
                     with UnitOfWork(self.db):
                         export.status = "running"
                         export.ffmpeg_args_json = json.dumps(command, ensure_ascii=True)
-                    self._run_ffmpeg(command)
+                    self._run_ffmpeg(command, job_id, job_service)
                     asset_error_message = None
                     thumbnail_path = None
                     preview_path = None
@@ -170,7 +178,9 @@ class ExportService:
                                 source_path=source_path,
                                 output_path=candidate_thumbnail,
                                 timestamp_sec=segment.representative_timestamp_sec,
-                            )
+                            ),
+                            job_id,
+                            job_service,
                         )
                         # Only link assets this run actually produced; a
                         # leftover file from an earlier export must not be
@@ -182,9 +192,13 @@ class ExportService:
                                 output_path=candidate_preview,
                                 start_sec=segment.padded_start_sec,
                                 end_sec=segment.padded_end_sec,
-                            )
+                            ),
+                            job_id,
+                            job_service,
                         )
                         preview_path = candidate_preview
+                    except ExportCancelledError:
+                        raise
                     except Exception as exc:
                         asset_error_message = getattr(exc, "message", str(exc))
                         job_service.log(
@@ -194,6 +208,8 @@ class ExportService:
                             asset_error_message,
                             {"export_id": export.id, "segment_id": export.segment_id},
                         )
+                    if job_service.is_cancel_requested(job_id):
+                        raise ExportCancelledError()
                     with UnitOfWork(self.db):
                         export.status = "succeeded"
                         export.output_path = self.storage.relative_path(output_path)
@@ -210,6 +226,26 @@ class ExportService:
                         export.error_message = None
                         export.asset_error_message = asset_error_message
                     completed += 1
+                except ExportCancelledError:
+                    # Remove partial files from the interrupted export;
+                    # earlier completed exports are kept.
+                    for partial in (
+                        output_path,
+                        candidate_thumbnail,
+                        candidate_preview,
+                    ):
+                        if partial is not None:
+                            partial.unlink(missing_ok=True)
+                    with UnitOfWork(self.db):
+                        for pending in exports[index - 1 :]:
+                            if pending.status in {"queued", "running"}:
+                                pending.status = "cancelled"
+                                pending.error_message = None
+                    job_service.cancel(
+                        job_id,
+                        {"completed": completed, "failed": failed},
+                    )
+                    return
                 except Exception as exc:
                     failed += 1
                     with UnitOfWork(self.db):
@@ -447,32 +483,68 @@ class ExportService:
             str(output_path),
         ]
 
-    def _run_ffmpeg(self, command: list[str]) -> None:
-        try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                check=False,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=3600,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise ValidationAppError(
-                message="ffmpeg export timed out.",
-                detail={"timeout_sec": 3600},
-                suggested_action="Check the source video or export a shorter segment.",
-            ) from exc
-        if completed.returncode != 0:
+    def _run_ffmpeg(
+        self,
+        command: list[str],
+        job_id: int | None = None,
+        job_service: JobService | None = None,
+        timeout_sec: float = 3600,
+    ) -> None:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._stop_process(process)
+                raise ValidationAppError(
+                    message="ffmpeg export timed out.",
+                    detail={"timeout_sec": timeout_sec},
+                    suggested_action=(
+                        "Check the source video or export a shorter segment."
+                    ),
+                )
+            try:
+                _stdout, stderr = process.communicate(
+                    timeout=min(0.5, remaining)
+                )
+                break
+            except subprocess.TimeoutExpired:
+                if (
+                    job_id is not None
+                    and job_service is not None
+                    and job_service.is_cancel_requested(job_id)
+                ):
+                    self._stop_process(process)
+                    raise ExportCancelledError() from None
+        if process.returncode != 0:
             raise ValidationAppError(
                 message="ffmpeg export failed.",
                 detail={
-                    "returncode": completed.returncode,
-                    "stderr": completed.stderr[-4000:],
+                    "returncode": process.returncode,
+                    "stderr": (stderr or "")[-4000:],
                 },
-                suggested_action="Retry with reencode mode or inspect the source video.",
+                suggested_action=(
+                    "Retry with reencode mode or inspect the source video."
+                ),
             )
+
+    @staticmethod
+    def _stop_process(process: subprocess.Popen[str]) -> None:
+        if process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
 
 
 def run_export_job(job_id: int) -> None:
